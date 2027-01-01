@@ -99,8 +99,15 @@ For reliable captures, pin the clocks:
 ### Nix (flake)
 
 ```sh
-nix run github:JezSonic/amdgpu-readable
+nix run github:JezSonic/amdgpu-readable                 # window (or --text for the terminal)
+nix run github:JezSonic/amdgpu-readable#with-rgp        # same, plus Radeon GPU Profiler
 ```
+
+`#with-rgp` downloads the proprietary Radeon GPU Profiler from AMD (gpuopen.com) and puts it on the
+tool's `PATH`, so `rgp capture` / `rgp open` work out of the box. Because RGP is unfree, this output
+is built with `allowUnfree` enabled for its own package set - choosing it is your explicit opt-in to
+AMD's license. The default output never pulls in unfree software. To keep it installed:
+`nix profile install github:JezSonic/amdgpu-readable#amdgpu-readable-rgp`.
 
 NixOS (flake-based configuration):
 
@@ -131,7 +138,7 @@ What the module sets up for you, and what you still need:
 | Mesa OpenGL/Vulkan drivers (RADV) for the window | the module sets `hardware.graphics.enable = true` (as a default) |
 | Access to `/dev/dri/*` | `programs.amdgpu-readable.users = [ "you" ]` (groups `video`, `render`) |
 | The `amdgpu` kernel driver | standard on NixOS for AMD GPUs (`services.xserver.videoDrivers = [ "amdgpu" ]` is only needed for X11 sessions) |
-| Radeon GPU Profiler (optional) | `withRgp = true` **and** allow the unfree package, see below |
+| Radeon GPU Profiler (optional) | `withRgp = true` **and** allow the unfree package, see below (the module builds with *your* nixpkgs config) |
 | A Vulkan program to capture (optional) | e.g. `environment.systemPackages = [ pkgs.vulkan-tools ];` (`vkcube`) |
 | Pinned clocks for profiling (optional) | run `echo profile_peak \| sudo tee /sys/bus/pci/devices/<BDF>/power_dpm_force_performance_level` |
 

@@ -10,19 +10,30 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      # The variant with Radeon GPU Profiler (unfree) is `.override { withRgp = true; }`
-      # or the programs.amdgpu-readable.withRgp option of the NixOS module.
-      packages = forAllSystems (pkgs: rec {
-        amdgpu-readable = pkgs.callPackage ./package.nix { };
-        default = amdgpu-readable;
-      });
+      packages = forAllSystems (pkgs:
+        let
+          system = pkgs.stdenv.hostPlatform.system;
+          # Radeon GPU Profiler is proprietary (unfree). Only the `amdgpu-readable-rgp` output
+          # below uses a nixpkgs with unfree enabled, so picking that output is your explicit
+          # opt-in to AMD's license; the default package never touches unfree software.
+          unfreePkgs = import nixpkgs { inherit system; config.allowUnfree = true; };
+        in
+        rec {
+          amdgpu-readable = pkgs.callPackage ./package.nix { };
+          amdgpu-readable-rgp = unfreePkgs.callPackage ./package.nix { withRgp = true; };
+          default = amdgpu-readable;
+        });
 
-      apps = forAllSystems (pkgs: {
-        default = {
-          type = "app";
-          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.default}/bin/amdgpu-readable";
-        };
-      });
+      apps = forAllSystems (pkgs:
+        let
+          system = pkgs.stdenv.hostPlatform.system;
+          mk = pkg: { type = "app"; program = "${pkg}/bin/amdgpu-readable"; };
+        in
+        {
+          default = mk self.packages.${system}.default;
+          # nix run github:JezSonic/amdgpu-readable#with-rgp   (downloads the unfree Radeon GPU Profiler)
+          with-rgp = mk self.packages.${system}.amdgpu-readable-rgp;
+        });
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
@@ -65,8 +76,9 @@
             };
             package = lib.mkOption {
               type = lib.types.package;
-              default = self.packages.${pkgs.stdenv.hostPlatform.system}.default.override { withRgp = cfg.withRgp; };
-              defaultText = lib.literalExpression "amdgpu-readable.packages.<system>.default";
+              # Built from the system's own pkgs, so your nixpkgs.config (allowUnfree etc.) applies.
+              default = pkgs.callPackage ./package.nix { withRgp = cfg.withRgp; };
+              defaultText = lib.literalExpression "pkgs.callPackage ./package.nix { withRgp = config.programs.amdgpu-readable.withRgp; }";
               description = "The amdgpu-readable package to install.";
             };
           };
