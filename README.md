@@ -68,7 +68,7 @@ page for every section with each value shown as a labelled card, gauge, chip or 
 that looks through all data, pause/refresh-rate controls and a "Copy as text" button. The
 `gpu_metrics` page has live charts for CPU core temperature/power/clocks, VCLK/DCLK and more.
 
-On NixOS, run it from the flake (`nix run "https://github.com/JezSonic/amdgpu-readable/archive/refs/heads/main.tar.gz"`), the
+On NixOS, run it from the flake (`nix run github:JezSonic/amdgpu-readable`), the
 installed package or `nix-shell`; they put the Wayland/X11/Vulkan libraries on `LD_LIBRARY_PATH`.
 A plain `cargo build` binary started outside such a shell fails with *"The wayland library could
 not be loaded"*.
@@ -98,12 +98,8 @@ For reliable captures, pin the clocks:
 
 ### Nix (flake)
 
-> This repository uses the SHA-256 git object format, which Nix's `github:` fetcher does not
-> support yet (`hash ... has wrong length for hash algorithm 'sha1'`). Fetch it as a tarball
-> instead, as in the examples below; `git+https://` does not work for the same reason.
-
 ```sh
-nix run "https://github.com/JezSonic/amdgpu-readable/archive/refs/heads/main.tar.gz"
+nix run github:JezSonic/amdgpu-readable
 ```
 
 NixOS (flake-based configuration):
@@ -111,7 +107,7 @@ NixOS (flake-based configuration):
 ```nix
 # flake.nix of your system
 inputs.amdgpu-readable = {
-  url = "https://github.com/JezSonic/amdgpu-readable/archive/refs/heads/main.tar.gz";
+  url = "github:JezSonic/amdgpu-readable";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 
