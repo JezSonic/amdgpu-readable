@@ -2,10 +2,11 @@
 
 use crate::collect::{self, Options, SECTIONS};
 use crate::model::{Block, ChartSpec, Item, Out, Section, Snapshot, Tile, Tone, Value};
-use crate::{Opts, amdsmi, text};
+use crate::{Opts, amdsmi, rgp, text};
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -214,6 +215,7 @@ struct GuiApp {
     dark: bool,
     palette: Palette,
     error: Option<String>,
+    rgp: RgpUi,
     // screenshot mode (developer option)
     shot: Option<String>,
     shot_page: Option<Page>,
@@ -519,7 +521,7 @@ const DASH_CHARTS: [&str; 5] = ["activity", "clocks", "temps", "power", "memory"
 /// Charts shown on the gpu_metrics page, in this order.
 const METRIC_CHARTS: [&str; 7] = ["core_power", "core_temp", "core_clock", "vcn_clock", "soc_clocks", "voltage", "fan"];
 
-fn page_content(ui: &mut egui::Ui, app: &GuiApp) {
+fn page_content(ui: &mut egui::Ui, app: &GuiApp, rgp_ui: &mut RgpUi) {
     let p = &app.palette;
     let q = app.search.trim().to_lowercase();
 
@@ -564,11 +566,28 @@ fn page_content(ui: &mut egui::Ui, app: &GuiApp) {
         Page::Section(id) => {
             let sec = snap.sections.iter().find(|s| &s.id == id).or_else(|| app.extras.get(id));
             let title = SECTIONS.iter().find(|(i, _, _)| i == id).map(|(_, t, _)| *t).unwrap_or("");
-            ui.heading(title);
+            ui.horizontal(|ui| {
+                ui.heading(title);
+                let refresh_id: Option<&'static str> = match id.as_str() {
+                    "amdsmi" => Some("amdsmi"),
+                    "rgp" => Some("rgp"),
+                    _ => None,
+                };
+                if let Some(rid) = refresh_id {
+                    if ui.button("Refresh").clicked() {
+                        let _ = app.cmd.send(Cmd::Extra(rid));
+                    }
+                }
+            });
             if let Some((_, _, d)) = SECTIONS.iter().find(|(i, _, _)| i == id) {
                 ui.label(RichText::new(*d).color(p.dim));
             }
             ui.add_space(6.0);
+            if id == "rgp" {
+                rgp_panel(ui, p, rgp_ui, snap);
+                ui.add_space(8.0);
+                ui.label(RichText::new("Environment").strong().size(15.0));
+            }
             if id == "metrics" {
                 for spec in METRIC_CHARTS.iter().filter_map(|id| snap.charts.iter().find(|c| c.id == *id)) {
                     chart(ui, p, spec, &app.history, snap.time, app.window(snap.time), true);
@@ -583,6 +602,258 @@ fn page_content(ui: &mut egui::Ui, app: &GuiApp) {
             }
         }
     }
+}
+
+// ───────────────────────────── Radeon GPU Profiler panel ─────────────────────────────
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum RgpMode {
+    #[default]
+    Frame,
+    Manual,
+    PerSubmit,
+}
+
+struct RgpUi {
+    cmd: String,
+    mode: RgpMode,
+    frame: String,
+    trigger: String,
+    child: Option<std::process::Child>,
+    status: Option<(String, Tone)>,
+    captures: Vec<rgp::Capture>,
+    scanned: Option<Instant>,
+}
+
+impl Default for RgpUi {
+    fn default() -> Self {
+        Self {
+            cmd: "vkcube".into(),
+            mode: RgpMode::Frame,
+            frame: "100".into(),
+            trigger: "/tmp/amdgpu-readable-trigger".into(),
+            child: None,
+            status: None,
+            captures: Vec::new(),
+            scanned: None,
+        }
+    }
+}
+
+fn tone_label(ui: &mut egui::Ui, p: &Palette, text: &str, tone: Tone) {
+    ui.label(RichText::new(text).color(p.tone(tone)));
+}
+
+fn rgp_panel(ui: &mut egui::Ui, p: &Palette, st: &mut RgpUi, snap: &Snapshot) {
+    // Poll the running program and keep the capture list fresh.
+    if let Some(ch) = &mut st.child {
+        match ch.try_wait() {
+            Ok(Some(code)) => {
+                let tone = if code.success() { Tone::Ok } else { Tone::Warn };
+                st.status = Some((format!("Program exited: {code}"), tone));
+                st.child = None;
+                st.scanned = None;
+            }
+            Ok(None) => ui.ctx().request_repaint_after(Duration::from_millis(500)),
+            Err(e) => {
+                st.status = Some((format!("Cannot query the program: {e}"), Tone::Bad));
+                st.child = None;
+            }
+        }
+    }
+    if st.scanned.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+        st.captures = rgp::captures();
+        st.scanned = Some(Instant::now());
+    }
+    ui.ctx().request_repaint_after(Duration::from_secs(2));
+
+    let bdf = snap.subtitle.split_whitespace().next().unwrap_or("").to_string();
+    let level_path = format!("/sys/bus/pci/devices/{bdf}/power_dpm_force_performance_level");
+    let level = std::fs::read_to_string(&level_path).unwrap_or_default().trim().to_string();
+    let have_rgp = rgp::tool_path(rgp::Tool::Profiler).is_some();
+
+    // ── Tools ──
+    card(ui, p, |ui| {
+        ui.label(RichText::new("Tools").strong().size(15.0));
+        ui.add_space(2.0);
+        egui::Grid::new("rgp-tools").num_columns(3).spacing([28.0, 8.0]).show(ui, |ui| {
+            for (tool, name, verb) in [
+                (rgp::Tool::Profiler, "Radeon GPU Profiler", "Open"),
+                (rgp::Tool::Panel, "Radeon Developer Panel", "Launch"),
+                (rgp::Tool::Service, "Radeon Developer Service", "Launch"),
+            ] {
+                ui.label(RichText::new(name).color(p.dim));
+                match rgp::tool_path(tool) {
+                    Some(path) => {
+                        tone_label(ui, p, "installed", Tone::Ok);
+                        if ui.button(verb).on_hover_text(path.display().to_string()).clicked() {
+                            st.status = Some(match rgp::spawn_tool(tool, None) {
+                                Ok(()) => (format!("Started {name}"), Tone::Ok),
+                                Err(e) => (format!("Could not start {name}: {e}"), Tone::Bad),
+                            });
+                        }
+                    }
+                    None => {
+                        tone_label(ui, p, "not installed", Tone::Dim);
+                        ui.label(RichText::new("run with: nix run github:JezSonic/amdgpu-readable#with-rgp").color(p.dim).small());
+                    }
+                }
+                ui.end_row();
+            }
+        });
+    });
+    ui.add_space(8.0);
+
+    // ── Capture ──
+    card(ui, p, |ui| {
+        ui.label(RichText::new("Capture a Vulkan program").strong().size(15.0));
+        ui.label(RichText::new("Runs the program with RADV tracing (MESA_VK_TRACE=rgp). A capture only happens when triggered.").color(p.dim).small());
+        ui.add_space(6.0);
+        let running = st.child.is_some();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Program").color(p.dim));
+            ui.add_enabled(
+                !running,
+                egui::TextEdit::singleline(&mut st.cmd).hint_text("vkcube   or   /path/to/game --arg").desired_width(f32::INFINITY),
+            );
+        });
+        ui.add_enabled_ui(!running, |ui| {
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut st.mode, RgpMode::Frame, "Capture frame");
+                ui.add_enabled(st.mode == RgpMode::Frame, egui::TextEdit::singleline(&mut st.frame).desired_width(60.0));
+                ui.add_space(12.0);
+                ui.radio_value(&mut st.mode, RgpMode::Manual, "Manual trigger");
+                ui.add_space(12.0);
+                ui.radio_value(&mut st.mode, RgpMode::PerSubmit, "Per submit (compute)");
+            });
+            if st.mode == RgpMode::Manual {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Trigger file").color(p.dim));
+                    ui.add(egui::TextEdit::singleline(&mut st.trigger).desired_width(320.0));
+                });
+            }
+        });
+
+        let args = rgp::split_args(&st.cmd);
+        let opts = rgp::CaptureOpts {
+            frame: if st.mode == RgpMode::Frame { st.frame.trim().parse().ok() } else { None },
+            per_submit: st.mode == RgpMode::PerSubmit,
+            trigger: (st.mode == RgpMode::Manual).then(|| st.trigger.clone()),
+        };
+        if !args.is_empty() {
+            let (_, desc) = rgp::capture_command(&opts, &args);
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("{desc} {}", st.cmd.trim())).monospace().color(p.dim).small());
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let frame_ok = st.mode != RgpMode::Frame || st.frame.trim().parse::<u32>().is_ok();
+            if ui.add_enabled(!running && !args.is_empty() && frame_ok, egui::Button::new("Start")).clicked() {
+                if st.mode == RgpMode::Manual {
+                    let _ = std::fs::remove_file(&st.trigger);
+                }
+                let (mut c, _) = rgp::capture_command(&opts, &args);
+                c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                st.status = Some(match c.spawn() {
+                    Ok(ch) => {
+                        st.child = Some(ch);
+                        let hint = match st.mode {
+                            RgpMode::Frame => format!("Running - a capture is taken at frame {}", st.frame.trim()),
+                            RgpMode::Manual => "Running - press \"Take capture now\"".to_string(),
+                            RgpMode::PerSubmit => "Running - captures are taken per submit".to_string(),
+                        };
+                        (hint, Tone::Ok)
+                    }
+                    Err(e) => (format!("Could not start {}: {e}", args[0]), Tone::Bad),
+                });
+            }
+            if ui.add_enabled(running && st.mode == RgpMode::Manual, egui::Button::new("Take capture now")).clicked() {
+                st.status = Some(match std::fs::write(&st.trigger, b"") {
+                    Ok(()) => ("Trigger file created - capturing…".to_string(), Tone::Ok),
+                    Err(e) => (format!("Cannot create {}: {e}", st.trigger), Tone::Bad),
+                });
+            }
+            if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
+                if let Some(ch) = &mut st.child {
+                    let _ = ch.kill();
+                }
+            }
+        });
+        if let Some((msg, tone)) = &st.status {
+            ui.add_space(4.0);
+            tone_label(ui, p, msg, *tone);
+        }
+    });
+    ui.add_space(8.0);
+
+    // ── Clocks ──
+    card(ui, p, |ui| {
+        ui.label(RichText::new("Clocks for profiling").strong().size(15.0));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Performance level").color(p.dim));
+            if level == "profile_peak" {
+                tone_label(ui, p, "profile_peak (fixed clocks)", Tone::Ok);
+            } else if level.is_empty() {
+                tone_label(ui, p, "unknown", Tone::Dim);
+            } else {
+                tone_label(ui, p, &format!("{level} - clocks vary, timings are less reliable"), Tone::Warn);
+            }
+        });
+        ui.label(RichText::new("Changing it needs root, so the commands are copied for you to run in a terminal.").color(p.dim).small());
+        ui.horizontal(|ui| {
+            if ui.button("Copy: pin clocks").clicked() {
+                ui.ctx().copy_text(format!("echo profile_peak | sudo tee {level_path}"));
+            }
+            if ui.button("Copy: restore auto").clicked() {
+                ui.ctx().copy_text(format!("echo auto | sudo tee {level_path}"));
+            }
+        });
+    });
+    ui.add_space(8.0);
+
+    // ── Captures ──
+    card(ui, p, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Captures ({})", st.captures.len())).strong().size(15.0));
+            if ui.button("Refresh").clicked() {
+                st.scanned = None;
+            }
+        });
+        ui.label(RichText::new("Mesa writes traces to /tmp; files in your home directory and the current directory are listed too.").color(p.dim).small());
+        if st.captures.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("No .rgp captures yet.").color(p.dim));
+            return;
+        }
+        ui.add_space(4.0);
+        let mut open: Option<PathBuf> = None;
+        egui::Grid::new("rgp-captures").num_columns(4).spacing([22.0, 7.0]).striped(true).show(ui, |ui| {
+            for c in st.captures.iter().take(30) {
+                ui.label(RichText::new(c.path.display().to_string()).monospace());
+                ui.label(RichText::new(crate::ui::bytes(c.size)).color(p.dim));
+                ui.label(RichText::new(rgp::age(c.modified)).color(p.dim));
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(have_rgp, egui::Button::new("Open in RGP"))
+                        .on_disabled_hover_text("Radeon GPU Profiler is not installed")
+                        .clicked()
+                    {
+                        open = Some(c.path.clone());
+                    }
+                    if ui.button("Copy path").clicked() {
+                        ui.ctx().copy_text(c.path.display().to_string());
+                    }
+                });
+                ui.end_row();
+            }
+        });
+        if let Some(path) = open {
+            st.status = Some(match rgp::spawn_tool(rgp::Tool::Profiler, Some(&path)) {
+                Ok(()) => (format!("Opening {} in RGP", path.display()), Tone::Ok),
+                Err(e) => (format!("Could not open RGP: {e}"), Tone::Bad),
+            });
+        }
+    });
 }
 
 // ───────────────────────────── the eframe app ─────────────────────────────
@@ -669,13 +940,15 @@ impl eframe::App for GuiApp {
             });
         });
 
+        let mut rgp_ui = std::mem::take(&mut self.rgp);
         egui::CentralPanel::default().show_inside(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
                 ui.add_space(8.0);
-                page_content(ui, self);
+                page_content(ui, self, &mut rgp_ui);
                 ui.add_space(24.0);
             });
         });
+        self.rgp = rgp_ui;
 
         // Developer option: --screenshot FILE
         self.frames += 1;
@@ -729,6 +1002,7 @@ pub fn run(opts: Opts) -> Result<(), String> {
         dark,
         palette,
         error: None,
+        rgp: RgpUi::default(),
         shot: opts.screenshot.clone(),
         shot_page: opts.screenshot.as_ref().map(|_| page.clone()),
         frames: 0,

@@ -70,7 +70,9 @@ rustPlatform.buildRustPackage {
         lib.optional withAmdSmi rocmPackages.amdsmi
         ++ lib.optional withRgp rgp;
       args =
-        lib.optionals (extraBins != [ ]) [ "--suffix" "PATH" ":" (lib.makeBinPath extraBins) ]
+        # Remember the original LD_LIBRARY_PATH so programs we start do not inherit our GUI libs.
+        lib.optionals withGui [ "--run" "export AMDGPU_READABLE_HOST_LD_LIBRARY_PATH=\"\${LD_LIBRARY_PATH-}\"" ]
+        ++ lib.optionals (extraBins != [ ]) [ "--suffix" "PATH" ":" (lib.makeBinPath extraBins) ]
         ++ lib.optionals withGui [
           "--suffix" "LD_LIBRARY_PATH" ":" "${lib.makeLibraryPath guiLibs}:/run/opengl-driver/lib"
         ];

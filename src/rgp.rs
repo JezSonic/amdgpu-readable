@@ -40,6 +40,7 @@ fn search_dirs() -> Vec<PathBuf> {
     v
 }
 
+#[derive(Clone)]
 pub struct Capture {
     pub path: PathBuf,
     pub size: u64,
@@ -63,7 +64,7 @@ pub fn captures() -> Vec<Capture> {
     out
 }
 
-fn age(t: SystemTime) -> String {
+pub fn age(t: SystemTime) -> String {
     let s = SystemTime::now().duration_since(t).map(|d| d.as_secs()).unwrap_or(0);
     match s {
         0..=59 => format!("{s}s ago"),
@@ -127,6 +128,51 @@ pub fn section(o: &mut Out, sysfs: &Path) {
     }
 }
 
+/// The Nix wrapper appends GUI libraries to `LD_LIBRARY_PATH` for *this* program. Programs we
+/// start (RGP, the profiled application) must not inherit them, so restore the original value.
+fn host_env(c: &mut Command) {
+    if let Ok(orig) = std::env::var("AMDGPU_READABLE_HOST_LD_LIBRARY_PATH") {
+        if orig.is_empty() {
+            c.env_remove("LD_LIBRARY_PATH");
+        } else {
+            c.env("LD_LIBRARY_PATH", orig);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Profiler,
+    Panel,
+    Service,
+}
+
+pub fn tool_path(t: Tool) -> Option<PathBuf> {
+    let idx = match t {
+        Tool::Profiler => 0,
+        Tool::Panel => 1,
+        Tool::Service => 2,
+    };
+    BINS[idx].1.iter().find_map(|b| which(b))
+}
+
+/// Starts a GUI tool detached from us (optionally with a file to open).
+pub fn spawn_tool(t: Tool, file: Option<&Path>) -> std::io::Result<()> {
+    let path = tool_path(t).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "tool not found in PATH"))?;
+    let mut c = Command::new(path);
+    if let Some(f) = file {
+        c.arg(f);
+    }
+    host_env(&mut c);
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let mut child = c.spawn()?;
+    // Reap it in the background so it does not stay a zombie.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 /// How a capture is triggered. Mesa only writes a trace when one of these fires (or F1 on X11).
 #[derive(Default)]
 pub struct CaptureOpts {
@@ -140,6 +186,53 @@ pub struct CaptureOpts {
 
 const DEFAULT_FRAME: u32 = 100;
 
+/// Builds the command that runs `cmd` with RADV tracing enabled, plus a human-readable
+/// description of the environment it sets.
+pub fn capture_command(o: &CaptureOpts, cmd: &[String]) -> (Command, String) {
+    let mut c = Command::new(&cmd[0]);
+    c.args(&cmd[1..]).env("MESA_VK_TRACE", "rgp");
+    host_env(&mut c);
+    // FRAME and TRIGGER are ignored by Mesa when PER_SUBMIT is enabled.
+    let desc = if o.per_submit {
+        c.env("MESA_VK_TRACE_PER_SUBMIT", "1");
+        "MESA_VK_TRACE=rgp MESA_VK_TRACE_PER_SUBMIT=1".to_string()
+    } else if let Some(t) = &o.trigger {
+        c.env("MESA_VK_TRACE_TRIGGER", t);
+        format!("MESA_VK_TRACE=rgp MESA_VK_TRACE_TRIGGER={t}")
+    } else {
+        let f = o.frame.unwrap_or(DEFAULT_FRAME);
+        c.env("MESA_VK_TRACE_FRAME", f.to_string());
+        format!("MESA_VK_TRACE=rgp MESA_VK_TRACE_FRAME={f}")
+    };
+    (c, desc)
+}
+
+/// Splits a command line into arguments, honouring single and double quotes.
+pub fn split_args(s: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quote, mut any) = (Vec::new(), String::new(), None::<char>, false);
+    for ch in s.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '"') | (None, '\'') => {
+                quote = Some(ch);
+                any = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// `rgp capture [--frame N | --per-submit | --trigger FILE] -- cmd args…`: runs a program with
 /// RADV tracing enabled and prints the new files. Per the Mesa docs, traces go to /tmp.
 pub fn capture(o: &CaptureOpts, cmd: &[String]) -> i32 {
@@ -148,20 +241,12 @@ pub fn capture(o: &CaptureOpts, cmd: &[String]) -> i32 {
         return 2;
     }
     let before: std::collections::HashSet<PathBuf> = captures().into_iter().map(|c| c.path).collect();
-    let mut c = Command::new(&cmd[0]);
-    c.args(&cmd[1..]).env("MESA_VK_TRACE", "rgp");
-    // FRAME and TRIGGER are ignored by Mesa when PER_SUBMIT is enabled.
-    if o.per_submit {
-        c.env("MESA_VK_TRACE_PER_SUBMIT", "1");
-        eprintln!("▶ MESA_VK_TRACE=rgp MESA_VK_TRACE_PER_SUBMIT=1 {}", cmd.join(" "));
-    } else if let Some(t) = &o.trigger {
-        c.env("MESA_VK_TRACE_TRIGGER", t);
-        eprintln!("▶ MESA_VK_TRACE=rgp MESA_VK_TRACE_TRIGGER={t} {}", cmd.join(" "));
-        eprintln!("  create the file to take a capture:  touch {t}");
-    } else {
-        let f = o.frame.unwrap_or(DEFAULT_FRAME);
-        c.env("MESA_VK_TRACE_FRAME", f.to_string());
-        eprintln!("▶ MESA_VK_TRACE=rgp MESA_VK_TRACE_FRAME={f} {}", cmd.join(" "));
+    let (mut c, desc) = capture_command(o, cmd);
+    eprintln!("▶ {desc} {}", cmd.join(" "));
+    if let Some(t) = &o.trigger {
+        if !o.per_submit {
+            eprintln!("  create the file to take a capture:  touch {t}");
+        }
     }
     match c.status() {
         Ok(s) => eprintln!("program exited: {s}"),
@@ -199,7 +284,10 @@ pub fn open(file: Option<&str>) -> i32 {
         },
     };
     eprintln!("▶ {} {}", bin.display(), path.display());
-    match Command::new(bin).arg(&path).status() {
+    let mut c = Command::new(bin);
+    c.arg(&path);
+    host_env(&mut c);
+    match c.status() {
         Ok(s) if s.success() => 0,
         Ok(_) => 1,
         Err(e) => {

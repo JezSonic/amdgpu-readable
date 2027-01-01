@@ -75,6 +75,11 @@ not be loaded"*.
 
 ### Radeon GPU Profiler
 
+In the window, the *Radeon GPU Profiler* page is a control panel: buttons to open RGP, the Developer
+Panel and the Developer Service; a form that starts a Vulkan program with RADV tracing and a choice of
+trigger (frame number, manual "Take capture now" button, per submit); copy-ready commands to pin or
+restore the GPU clocks; and the list of captures with "Open in RGP". The command-line equivalents:
+
 RGP is a GUI for `.rgp` files rather than a live data source, so the integration works like this:
 
 ```sh
