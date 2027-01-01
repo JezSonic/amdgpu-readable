@@ -16,16 +16,36 @@ release for that tag. Install a built RPM with `sudo dnf install ./amdgpu-readab
 
 `ci.yml` builds the RPM and runs the tests on every push and pull request.
 
+## Secrets and variables
+
+Add them under *Settings -> Secrets and variables -> Actions*. **All of them are optional**: a step
+that lacks its secret is skipped, so the workflow runs unconfigured (it then only attaches unsigned
+RPMs to the release).
+
+| Name | Kind | Used for |
+|------|------|----------|
+| `RPM_GPG_PRIVATE_KEY` | secret | ASCII-armored private key (`gpg --armor --export-secret-keys <id>`); when set, the RPMs are signed and the public key is attached to the release as `RPM-GPG-KEY-amdgpu-readable` |
+| `RPM_GPG_PASSPHRASE` | secret | passphrase of that key (omit for a key without one) |
+| `COPR_WEBHOOK_URL` | secret | trigger a COPR build through its custom webhook (simplest option) |
+| `COPR_API_LOGIN`, `COPR_API_USERNAME`, `COPR_API_TOKEN` | secrets | alternative to the webhook: upload the SRPM with `copr-cli` using the values from <https://copr.fedorainfracloud.org/api/> (the token expires after 180 days) |
+| `COPR_PROJECT` | variable | COPR project for the API route, e.g. `youruser/amdgpu-readable` |
+
+Use either the webhook or the API token, not both (with a token set, the webhook is ignored).
+The signing and COPR-API steps have not been exercised against a real key/project yet.
+
 ## COPR (a `dnf copr enable` repository)
 
-1. Create a COPR project (Fedora versions 43, 44, rawhide; architecture x86_64) and **enable
+1. Create a COPR project (Fedora 43, 44 and rawhide; architecture x86_64) and **enable
    "Internet access during builds"** in its settings: the spec runs `cargo build`, which downloads
    crates.
-2. Add a package: source type **SCM**, clone URL `https://github.com/JezSonic/amdgpu-readable.git`,
-   committish `main`, spec `pkg/fedora/amdgpu-readable.spec`, build SRPM with **`make srpm`**
-   (COPR then runs `.copr/Makefile`).
-3. Copy the project's custom webhook URL (Settings -> Integrations) into the repository secret
-   `COPR_WEBHOOK_URL`. The release workflow calls it after the RPMs are attached.
+2. Either
+   - **webhook route:** add a package with source type **SCM**, clone URL
+     `https://github.com/JezSonic/amdgpu-readable.git`, committish `main`, spec
+     `pkg/fedora/amdgpu-readable.spec`, and *Build SRPM with* **`make srpm`** (COPR then runs
+     `.copr/Makefile`). Copy the project's custom webhook URL (Settings -> Integrations) into the
+     `COPR_WEBHOOK_URL` secret; or
+   - **API route:** set the `COPR_API_*` secrets and the `COPR_PROJECT` variable; the release
+     workflow uploads the SRPM itself, no package definition is needed beyond creating the project.
 
 Users then install with:
 
@@ -33,6 +53,9 @@ Users then install with:
 sudo dnf copr enable <copr-user>/amdgpu-readable
 sudo dnf install amdgpu-readable
 ```
+
+COPR signs its own repositories; the `RPM_GPG_*` secrets only affect the RPMs attached to GitHub
+releases.
 
 ## Why not RPM Fusion?
 

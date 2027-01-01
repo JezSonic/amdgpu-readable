@@ -1,7 +1,10 @@
 name: release
 
 # Builds Fedora RPMs for every published GitHub release, attaches them to the release and
-# (optionally) triggers a COPR rebuild. Modelled on the LACT project's release pipeline.
+# (optionally) signs them and triggers a COPR build. Modelled on the LACT project's pipeline.
+#
+# Every publishing step below is OPTIONAL: it only runs when its secret/variable is set, so the
+# workflow works out of the box with no configuration. See docs/PACKAGING.md for the full list.
 on:
   release:
     types: [published]
@@ -24,6 +27,11 @@ jobs:
         fedora: ["43", "44"]
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      # --- optional secrets -------------------------------------------------------------
+      # ASCII-armored private key (gpg --armor --export-secret-keys <id>) used to sign the RPMs.
+      RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+      # Passphrase of that key (leave unset for a key without a passphrase).
+      RPM_GPG_PASSPHRASE: ${{ secrets.RPM_GPG_PASSPHRASE }}
     steps:
       - name: Checkout the release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -47,30 +55,82 @@ jobs:
             git config --global --add safe.directory /src
             make -f .copr/Makefile srpm outdir=/out
             rpmbuild --rebuild /out/*.src.rpm --define "_rpmdir /out/rpms"
-            chown -R '"$(id -u):$(id -g)"' /out
             mkdir -p /src/dist
             cp /out/rpms/*/*.rpm /src/dist/
             chown -R '"$(id -u):$(id -g)"' /src/dist
           '
           ls -l dist
 
-      - name: Attach the RPM to the release
+      # UNTESTED: written from the rpmsign/gpg documentation, not yet run against a real key.
+      - name: Sign the RPMs with GPG
+        if: env.RPM_GPG_PRIVATE_KEY != ''
+        run: |
+          docker run --rm -e RPM_GPG_PRIVATE_KEY -e RPM_GPG_PASSPHRASE \
+            -v "$PWD/dist":/dist "fedora:${{ matrix.fedora }}" bash -euo pipefail -c '
+            dnf -y install rpm-sign gnupg2
+            export GNUPGHOME; GNUPGHOME=$(mktemp -d); chmod 700 "$GNUPGHOME"
+            printf "%s\n" "$RPM_GPG_PRIVATE_KEY" | gpg --batch --quiet --pinentry-mode loopback \
+              --passphrase "${RPM_GPG_PASSPHRASE:-}" --import
+            keyid=$(gpg --list-secret-keys --with-colons | awk -F: "/^fpr/ {print \$10; exit}")
+            passfile=$(mktemp); printf "%s" "${RPM_GPG_PASSPHRASE:-}" > "$passfile"
+            rpmsign --define "_gpg_name $keyid" \
+              --define "__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file $passfile --no-secmem-warning -u %{_gpg_name} -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}" \
+              --addsign /dist/*.rpm
+            gpg --export --armor "$keyid" > /dist/RPM-GPG-KEY-amdgpu-readable
+            chmod a+r /dist/*
+          '
+
+      - name: Attach the RPMs (and the public signing key, if any) to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" dist/*.rpm --clobber
+        run: gh release upload "$TAG" dist/* --clobber
 
   copr:
-    name: Trigger COPR
+    name: Publish to COPR
     needs: rpm
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      # --- optional: choose ONE of the two ways to trigger COPR -----------------------------
+      # (a) webhook: COPR project -> Settings -> Integrations -> "Custom webhook" URL.
+      COPR_WEBHOOK_URL: ${{ secrets.COPR_WEBHOOK_URL }}
+      # (b) API token: https://copr.fedorainfracloud.org/api/ (the token is valid for 180 days).
+      COPR_API_LOGIN: ${{ secrets.COPR_API_LOGIN }}
+      COPR_API_USERNAME: ${{ secrets.COPR_API_USERNAME }}
+      COPR_API_TOKEN: ${{ secrets.COPR_API_TOKEN }}
+      # Repository VARIABLE (not a secret), e.g. "youruser/amdgpu-readable".
+      COPR_PROJECT: ${{ vars.COPR_PROJECT }}
     steps:
-      # Optional: set the COPR_WEBHOOK_URL repository secret (see docs/PACKAGING.md).
-      - name: Call the COPR webhook
-        env:
-          COPR_WEBHOOK_URL: ${{ secrets.COPR_WEBHOOK_URL }}
+      - name: Nothing to do
+        if: env.COPR_WEBHOOK_URL == '' && env.COPR_API_TOKEN == ''
+        run: echo "No COPR secrets configured (COPR_WEBHOOK_URL or COPR_API_TOKEN); skipping COPR."
+
+      - name: Trigger COPR through the webhook
+        if: env.COPR_WEBHOOK_URL != '' && env.COPR_API_TOKEN == ''
+        run: curl --fail -X POST "$COPR_WEBHOOK_URL"
+
+      - name: Checkout the release tag
+        if: env.COPR_API_TOKEN != '' && env.COPR_PROJECT != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+
+      # UNTESTED against a real COPR project.
+      - name: Upload the SRPM to COPR through the API
+        if: env.COPR_API_TOKEN != '' && env.COPR_PROJECT != ''
         run: |
-          if [ -z "$COPR_WEBHOOK_URL" ]; then
-            echo "COPR_WEBHOOK_URL is not set; skipping the COPR rebuild."
-            exit 0
-          fi
-          curl --fail -X POST "$COPR_WEBHOOK_URL"
+          sudo apt-get update
+          sudo apt-get install -y rpm make git pipx
+          pipx install copr-cli
+          export PATH="$HOME/.local/bin:$PATH"
+          make -f .copr/Makefile srpm outdir="$PWD/srpm"
+          mkdir -p ~/.config
+          cat > ~/.config/copr <<CONF
+          [copr-cli]
+          login = $COPR_API_LOGIN
+          username = $COPR_API_USERNAME
+          token = $COPR_API_TOKEN
+          copr_url = https://copr.fedorainfracloud.org
+          CONF
+          copr-cli build --nowait "$COPR_PROJECT" srpm/*.src.rpm
