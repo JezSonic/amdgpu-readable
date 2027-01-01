@@ -161,6 +161,17 @@ or use the overlay `amdgpu-readable.overlays.default` (provides `pkgs.amdgpu-rea
 The package appends `amd-smi` to the **end** of `PATH`, so a version already on your system wins.
 `rgp` is unfree (`allowUnfree` / `allowUnfreePredicate`), so it is off by default.
 
+### Fedora (RPM)
+
+Every GitHub release has ready-made RPMs for Fedora 43 and 44 attached:
+
+```sh
+sudo dnf install ./amdgpu-readable-*.fc43.x86_64.rpm
+```
+
+A COPR repository can be set up as well; see [docs/PACKAGING.md](docs/PACKAGING.md) (this also
+explains why the package is not, and cannot be pushed automatically to, RPM Fusion).
+
 ### Cargo
 
 Requirements: Rust (2024 edition), `pkg-config` and `libdrm` (including `libdrm_amdgpu`).

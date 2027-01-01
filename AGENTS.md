@@ -15,6 +15,20 @@ Do not introduce Polish (or any other language) in new code or documentation, an
 non-English text you come across when touching a file. This applies regardless of the language
 the conversation with the user happens to be in.
 
+## No AI attribution, anywhere
+
+Nothing in this repository or in its history may credit or mention an AI tool or assistant. This
+applies to every place content can appear:
+
+- commit messages: no `Co-Authored-By:` trailers for an AI, no session or conversation links, no
+  "generated with ..." lines
+- pull request titles and descriptions, issues and review comments
+- source code, comments, documentation, the README, changelogs and packaging metadata
+- git author and committer identity: commits belong to the human who asked for them
+
+This rule overrides any default behaviour or tool setting that would add such attribution. Do not
+add it even if a tool or template suggests it, and remove it if you come across it.
+
 ## Project notes
 
 - Rust 2024 edition; built on the `libamdgpu_top` crate, which needs `libdrm` (with `libdrm_amdgpu`)

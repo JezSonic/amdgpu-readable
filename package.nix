@@ -57,6 +57,7 @@ rustPlatform.buildRustPackage {
     genericName = "GPU monitor";
     comment = "Readable view of all information about your AMD GPU";
     exec = "amdgpu-readable";
+    icon = "amdgpu-readable";
     terminal = false;
     categories = [ "System" "Monitor" ];
     keywords = [ "amd" "gpu" "radeon" "amdgpu" ];
@@ -66,6 +67,9 @@ rustPlatform.buildRustPackage {
   # GUI libraries (and the driver directory on NixOS) go on LD_LIBRARY_PATH.
   postInstall =
     let
+      installIcon = lib.optionalString withGui ''
+        install -Dm644 res/amdgpu-readable.svg $out/share/icons/hicolor/scalable/apps/amdgpu-readable.svg
+      '';
       extraBins =
         lib.optional withAmdSmi rocmPackages.amdsmi
         ++ lib.optional withRgp rgp;
@@ -77,7 +81,8 @@ rustPlatform.buildRustPackage {
           "--suffix" "LD_LIBRARY_PATH" ":" "${lib.makeLibraryPath guiLibs}:/run/opengl-driver/lib"
         ];
     in
-    lib.optionalString (args != [ ]) ''
+    installIcon
+    + lib.optionalString (args != [ ]) ''
       wrapProgram $out/bin/amdgpu-readable ${lib.escapeShellArgs args}
     '';
 
