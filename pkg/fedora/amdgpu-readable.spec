@@ -1,7 +1,7 @@
 # Built both by CI (release assets) and by COPR (see .copr/Makefile).
 # `pkg_version` is injected by the Makefile from Cargo.toml so the tag, Cargo.toml and RPM agree.
 Name:           amdgpu-readable
-Version:        %{?pkg_version}%{!?pkg_version:0.1.0}
+Version:        %{?pkg_version}%{!?pkg_version:0.2.0}
 Release:        1%{?dist}
 Summary:        Readable view of all information about an AMD GPU
 # amdgpu-sysfs (LGPL-3.0-or-later) is linked in statically. The licenses of the other Rust crates are
