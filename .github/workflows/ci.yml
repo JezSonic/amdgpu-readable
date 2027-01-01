@@ -1,0 +1,31 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  fedora-rpm:
+    name: Build (Fedora ${{ matrix.fedora }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: ["43"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: Build the RPM (catches packaging and build breakage early)
+        run: |
+          docker run --rm -v "$PWD":/src -w /src "fedora:${{ matrix.fedora }}" bash -euxo pipefail -c '
+            dnf -y install rpm-build make git rust cargo gcc pkgconf-pkg-config \
+              libdrm-devel desktop-file-utils
+            git config --global --add safe.directory /src
+            make -f .copr/Makefile srpm outdir=/out
+            rpmbuild --rebuild /out/*.src.rpm --define "_rpmdir /out/rpms"
+          '

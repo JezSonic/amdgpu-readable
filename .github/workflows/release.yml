@@ -1,0 +1,76 @@
+name: release
+
+# Builds Fedora RPMs for every published GitHub release, attaches them to the release and
+# (optionally) triggers a COPR rebuild. Modelled on the LACT project's release pipeline.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to (re)build, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  rpm:
+    name: RPM (Fedora ${{ matrix.fedora }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: ["43", "44"]
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Checkout the release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$cargo_version" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match the Cargo.toml version $cargo_version"
+            exit 1
+          fi
+
+      - name: Build the RPM in a Fedora container
+        run: |
+          docker run --rm -v "$PWD":/src -w /src "fedora:${{ matrix.fedora }}" bash -euxo pipefail -c '
+            dnf -y install rpm-build make git rust cargo gcc pkgconf-pkg-config \
+              libdrm-devel desktop-file-utils
+            git config --global --add safe.directory /src
+            make -f .copr/Makefile srpm outdir=/out
+            rpmbuild --rebuild /out/*.src.rpm --define "_rpmdir /out/rpms"
+            chown -R '"$(id -u):$(id -g)"' /out
+            mkdir -p /src/dist
+            cp /out/rpms/*/*.rpm /src/dist/
+            chown -R '"$(id -u):$(id -g)"' /src/dist
+          '
+          ls -l dist
+
+      - name: Attach the RPM to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/*.rpm --clobber
+
+  copr:
+    name: Trigger COPR
+    needs: rpm
+    runs-on: ubuntu-latest
+    steps:
+      # Optional: set the COPR_WEBHOOK_URL repository secret (see docs/PACKAGING.md).
+      - name: Call the COPR webhook
+        env:
+          COPR_WEBHOOK_URL: ${{ secrets.COPR_WEBHOOK_URL }}
+        run: |
+          if [ -z "$COPR_WEBHOOK_URL" ]; then
+            echo "COPR_WEBHOOK_URL is not set; skipping the COPR rebuild."
+            exit 0
+          fi
+          curl --fail -X POST "$COPR_WEBHOOK_URL"

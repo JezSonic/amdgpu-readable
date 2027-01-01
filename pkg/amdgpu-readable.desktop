@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=AMDGPU Readable
+GenericName=GPU monitor
+Comment=Readable view of all information about your AMD GPU
+Exec=amdgpu-readable
+Icon=amdgpu-readable
+Terminal=false
+Categories=System;Monitor;
+Keywords=amd;gpu;radeon;amdgpu;
