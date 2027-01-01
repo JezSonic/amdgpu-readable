@@ -24,7 +24,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD":/src -w /src "fedora:${{ matrix.fedora }}" bash -euxo pipefail -c '
             dnf -y install rpm-build make git rust cargo gcc pkgconf-pkg-config \
-              libdrm-devel desktop-file-utils
+              libdrm-devel desktop-file-utils systemd-rpm-macros
             git config --global --add safe.directory /src
             make -f .copr/Makefile srpm outdir=/out
             rpmbuild --rebuild /out/*.src.rpm --define "_rpmdir /out/rpms"
