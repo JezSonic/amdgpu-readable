@@ -42,28 +42,54 @@ instead of a wall of text.
 
 ## Usage
 
+Running it without arguments opens the graphical window. Use `--text` for terminal output.
+
 ```sh
-amdgpu-readable                              # everything, once
-amdgpu-readable -w 1 --only live,processes   # live view, refreshed every second
-amdgpu-readable --skip driver,amdsmi         # hide some sections
+amdgpu-readable                              # graphical window (default)
+amdgpu-readable --text                       # everything, once, as text
+amdgpu-readable -w 1 --only live,processes   # text mode, refreshed every second
+amdgpu-readable --text --skip driver,amdsmi  # hide some sections
 amdgpu-readable -i 1                         # second card
 amdgpu-readable --list-sections
 ```
 
-Options: `-i/--index N`, `-w/--watch [SECS]`, `--only a,b`, `--skip a,b`, `--fast`
-(skip fdinfo sampling), `--no-color`, `--list-sections`. Colors are disabled automatically when
-the output is redirected or `NO_COLOR` is set. In `--watch` mode the `amdsmi` section is skipped
-by default (it spawns several Python processes) - enable it explicitly with `--only`.
+Options: `-g/--gui`, `-t/--text`, `-i/--index N`, `-w/--watch [SECS]`, `--only a,b`, `--skip a,b`,
+`--fast` (skip fdinfo sampling), `--no-color`, `--list-sections`. The terminal-only options
+(`--watch`, `--only`, `--skip`, `--fast`, `--no-color`) select text mode automatically, and so does
+running without a graphical session (no `WAYLAND_DISPLAY`/`DISPLAY`). Colors are disabled
+automatically when the output is redirected or `NO_COLOR` is set. In `--watch` mode the `amdsmi`
+section is skipped by default (it spawns several Python processes) - enable it explicitly with
+`--only`.
+
+### Graphical window
+
+A native window with a dashboard of live gauges and charts (history of the last two minutes), a
+page for every section with each value shown as a labelled card, gauge, chip or table, a search box
+that looks through all data, pause/refresh-rate controls and a "Copy as text" button. The
+`gpu_metrics` page has live charts for CPU core temperature/power/clocks, VCLK/DCLK and more.
+
+On NixOS, run it from the flake (`nix run github:JezSonic/amdgpu-readable`), the
+installed package or `nix-shell`; they put the Wayland/X11/Vulkan libraries on `LD_LIBRARY_PATH`.
+A plain `cargo build` binary started outside such a shell fails with *"The wayland library could
+not be loaded"*.
 
 ### Radeon GPU Profiler
 
 RGP is a GUI for `.rgp` files rather than a live data source, so the integration works like this:
 
 ```sh
-amdgpu-readable rgp capture -- vkcube   # runs a program with MESA_VK_TRACE=rgp (RADV)
-amdgpu-readable rgp list                # lists the .rgp captures that were found
-amdgpu-readable rgp open [file.rgp]     # opens it in RadeonGPUProfiler (newest by default)
+amdgpu-readable rgp capture -- vkcube                 # capture frame 100 (MESA_VK_TRACE_FRAME)
+amdgpu-readable rgp capture --frame 300 -- vkcube     # a different frame
+amdgpu-readable rgp capture --trigger /tmp/t -- game  # capture when you run: touch /tmp/t
+amdgpu-readable rgp capture --per-submit -- ./compute # per-submit capture (compute-only workloads)
+amdgpu-readable rgp list                              # lists the .rgp captures that were found
+amdgpu-readable rgp open [file.rgp]                   # opens it in RadeonGPUProfiler (newest by default)
 ```
+
+This sets `MESA_VK_TRACE=rgp` (RADV) plus one trigger. Per the
+[Mesa environment variable docs](https://docs.mesa3d.org/envvars.html), a capture only happens
+when it is triggered (F1 on X11, `MESA_VK_TRACE_FRAME` or `MESA_VK_TRACE_TRIGGER`; both of those
+are ignored with `MESA_VK_TRACE_PER_SUBMIT`), and traces are written to `/tmp`.
 
 For reliable captures, pin the clocks:
 `echo profile_peak | sudo tee /sys/bus/pci/devices/<BDF>/power_dpm_force_performance_level`.
@@ -76,22 +102,46 @@ For reliable captures, pin the clocks:
 nix run github:JezSonic/amdgpu-readable
 ```
 
-NixOS:
+NixOS (flake-based configuration):
 
 ```nix
-# your system flake.nix
+# flake.nix of your system
 inputs.amdgpu-readable = {
   url = "github:JezSonic/amdgpu-readable";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 
-# inside modules = [ ... ]
+# inside modules = [ ... ] (or in any imported module)
 amdgpu-readable.nixosModules.default
 {
-  programs.amdgpu-readable.enable = true;
-  # programs.amdgpu-readable.withRgp = true;   # Radeon GPU Profiler on PATH (unfree!)
+  programs.amdgpu-readable = {
+    enable = true;
+    users = [ "your-user" ];   # adds the `video` and `render` groups
+    # withRgp = true;          # Radeon GPU Profiler on PATH (unfree, see below)
+  };
 }
 ```
+
+What the module sets up for you, and what you still need:
+
+| Need | Provided by |
+|------|-------------|
+| The program with its Wayland/X11/Vulkan/GL runtime libraries | `programs.amdgpu-readable.enable` (the package wraps `LD_LIBRARY_PATH`) |
+| `amd-smi` for the *AMD SMI* section | bundled in the package (`rocmPackages.amdsmi`), appended to the end of `PATH` |
+| Mesa OpenGL/Vulkan drivers (RADV) for the window | the module sets `hardware.graphics.enable = true` (as a default) |
+| Access to `/dev/dri/*` | `programs.amdgpu-readable.users = [ "you" ]` (groups `video`, `render`) |
+| The `amdgpu` kernel driver | standard on NixOS for AMD GPUs (`services.xserver.videoDrivers = [ "amdgpu" ]` is only needed for X11 sessions) |
+| Radeon GPU Profiler (optional) | `withRgp = true` **and** allow the unfree package, see below |
+| A Vulkan program to capture (optional) | e.g. `environment.systemPackages = [ pkgs.vulkan-tools ];` (`vkcube`) |
+| Pinned clocks for profiling (optional) | run `echo profile_peak \| sudo tee /sys/bus/pci/devices/<BDF>/power_dpm_force_performance_level` |
+
+Radeon GPU Profiler is unfree. If you enable `withRgp`, allow it explicitly:
+
+```nix
+nixpkgs.config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) [ "rgp" ];
+```
+
+(merge it with your existing predicate if you already have one).
 
 Without the module: `environment.systemPackages = [ amdgpu-readable.packages.${system}.default ];`
 or use the overlay `amdgpu-readable.overlays.default` (provides `pkgs.amdgpu-readable`).
@@ -104,10 +154,12 @@ The package appends `amd-smi` to the **end** of `PATH`, so a version already on 
 Requirements: Rust (2024 edition), `pkg-config` and `libdrm` (including `libdrm_amdgpu`).
 
 ```sh
-nix-shell        # or: nix develop
+nix-shell        # or: nix develop   (also exports LD_LIBRARY_PATH for the GUI)
 cargo build --release
-./target/release/amdgpu-readable
+./target/release/amdgpu-readable --gui
 ```
+
+`cargo build --no-default-features` builds a CLI-only binary without the graphical window.
 
 ## Limitations
 
@@ -116,8 +168,9 @@ cargo build --release
   Unsupported values are hidden.
 * debugfs is not read (it needs root).
 * Access to `/dev/dri/*` is required (usually the `video`/`render` groups).
-* The RGP integration has only been tested for tool detection and launching; the `MESA_VK_TRACE_*`
-  variables come from the Mesa documentation and were not verified against a real capture.
+* The RGP integration has been tested for tool detection and for launching programs. The
+  `MESA_VK_TRACE_*` variables were checked against the Mesa documentation, but no real `.rgp`
+  capture has been taken with it yet.
 
 ## License
 

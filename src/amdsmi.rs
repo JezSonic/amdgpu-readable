@@ -1,7 +1,7 @@
 //! Integration with `amd-smi` (AMD SMI). We call the CLI with `--json` and only show what it
 //! actually returned (`N/A` fields are skipped - on many APUs almost everything is N/A).
 
-use crate::ui::{self, Out};
+use crate::model::Out;
 use serde_json::Value;
 use std::process::Command;
 
@@ -79,54 +79,65 @@ fn scalar(v: &Value) -> Option<String> {
     }
 }
 
-/// Prints one nested value under a header, but only if it contains anything but N/A.
-fn print_child(o: &mut Out, header: String, val: &Value, depth: usize, pad: &str) -> usize {
-    let mut probe = Out::new();
-    if print_tree(&mut probe, val, depth + 1) == 0 {
-        return 0;
-    }
-    o.raw(format!("  {pad}{}", ui::bold(&header)));
-    o.buf.push_str(&probe.buf);
-    1 + probe.buf.lines().count()
-}
-
-/// Recursively prints the tree and returns how many lines were actually written.
-fn print_tree(o: &mut Out, v: &Value, depth: usize) -> usize {
-    let pad = "  ".repeat(depth);
-    let mut count = 0;
+/// Flattens a JSON tree into (path, value) leaves, skipping N/A values.
+fn flatten(v: &Value, path: &mut Vec<String>, out: &mut Vec<(String, String)>) {
     match v {
-        Value::Object(m) => {
+        Value::Object(m) if scalar(v).is_none() => {
             for (k, val) in m {
-                if is_na(val) {
-                    continue;
-                }
-                match scalar(val) {
-                    Some(s) if is_na(&Value::String(s.clone())) => {}
-                    Some(s) => {
-                        o.raw(format!("  {pad}{:<28} {s}", ui::dim(&humanize(k))));
-                        count += 1;
-                    }
-                    None => count += print_child(o, humanize(k), val, depth, &pad),
-                }
+                path.push(humanize(k));
+                flatten(val, path, out);
+                path.pop();
             }
         }
         Value::Array(a) => {
             for (i, val) in a.iter().enumerate() {
-                if is_na(val) {
-                    continue;
-                }
-                match scalar(val) {
-                    Some(s) => {
-                        o.raw(format!("  {pad}{:<28} {s}", ui::dim(&format!("[{i}]"))));
-                        count += 1;
-                    }
-                    None => count += print_child(o, format!("[{i}]"), val, depth, &pad),
+                path.push(format!("[{i}]"));
+                flatten(val, path, out);
+                path.pop();
+            }
+        }
+        _ => {
+            if is_na(v) {
+                return;
+            }
+            if let Some(s) = scalar(v) {
+                if !is_na(&Value::String(s.clone())) {
+                    out.push((path.join(" › "), s));
                 }
             }
         }
-        _ => {}
     }
-    count
+}
+
+/// Emits one group per top-level key; returns whether anything was shown.
+fn print_tree(o: &mut Out, prefix: &str, v: &Value) -> bool {
+    let Value::Object(m) = v else { return false };
+    let mut shown = false;
+    let mut general: Vec<(String, String)> = Vec::new();
+    for (k, val) in m {
+        let mut leaves = Vec::new();
+        flatten(val, &mut Vec::new(), &mut leaves);
+        if leaves.is_empty() {
+            continue;
+        }
+        shown = true;
+        // A scalar at the top level has an empty remaining path: collect those under "General".
+        if scalar(val).is_some() {
+            general.push((humanize(k), leaves.remove(0).1));
+            continue;
+        }
+        o.sub(&format!("{prefix}: {}", humanize(k)));
+        for (path, value) in leaves {
+            o.kv(if path.is_empty() { "value" } else { &path }, value);
+        }
+    }
+    if !general.is_empty() {
+        o.sub(&format!("{prefix}: General"));
+        for (k, val) in general {
+            o.kv(&k, val);
+        }
+    }
+    shown
 }
 
 pub fn section(o: &mut Out, bdf: &str) {
@@ -144,21 +155,18 @@ pub fn section(o: &mut Out, bdf: &str) {
     }
     let mut shown_any = false;
     for (sub, title) in [
-        ("static", "Static (amd-smi static)"),
-        ("metric", "Metrics (amd-smi metric)"),
-        ("firmware", "Firmware (amd-smi firmware)"),
-        ("process", "Processes (amd-smi process)"),
+        ("static", "Static"),
+        ("metric", "Metrics"),
+        ("firmware", "Firmware"),
+        ("process", "Processes"),
     ] {
         let Some(v) = run_json(&bin, sub, bdf).and_then(gpu_entry) else {
             continue;
         };
-        let mut sec = Out::new();
-        if print_tree(&mut sec, &v, 0) > 0 {
-            o.sub(title);
-            o.append(&sec);
+        if print_tree(o, title, &v) {
             shown_any = true;
         } else {
-            o.note(&format!("{title}: every field is N/A on this card"));
+            o.note(&format!("{title} (amd-smi {sub}): every field is N/A on this card"));
         }
     }
     if !shown_any {

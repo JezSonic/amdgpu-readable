@@ -4,14 +4,41 @@
   pkg-config,
   libdrm,
   makeWrapper,
+  copyDesktopItems,
+  makeDesktopItem,
   rocmPackages,
   rgp,
+  wayland,
+  libxkbcommon,
+  vulkan-loader,
+  libGL,
+  libx11,
+  libxcursor,
+  libxi,
+  libxrandr,
+  libxcb,
+  # Build the native window (egui). Disable for a CLI-only package.
+  withGui ? true,
   # Put amd-smi on the wrapper PATH (used by the "amdsmi" section); free software
   withAmdSmi ? true,
   # Radeon GPU Profiler is unfree, so it is opt-in (requires allowUnfree)
   withRgp ? false,
 }:
 
+let
+  # The GUI loads these at runtime (winit/wgpu use dlopen).
+  guiLibs = [
+    wayland
+    libxkbcommon
+    vulkan-loader
+    libGL
+    libx11
+    libxcursor
+    libxi
+    libxrandr
+    libxcb
+  ];
+in
 rustPlatform.buildRustPackage {
   pname = "amdgpu-readable";
   version = "0.1.0";
@@ -19,23 +46,41 @@ rustPlatform.buildRustPackage {
   src = lib.cleanSource ./.;
   cargoLock.lockFile = ./Cargo.lock;
 
-  nativeBuildInputs = [ pkg-config makeWrapper ];
+  buildNoDefaultFeatures = !withGui;
+
+  nativeBuildInputs = [ pkg-config makeWrapper ] ++ lib.optional withGui copyDesktopItems;
   buildInputs = [ libdrm ];
 
-  # The tools are appended to the END of PATH, so the user's own versions take precedence.
+  desktopItems = lib.optional withGui (makeDesktopItem {
+    name = "amdgpu-readable";
+    desktopName = "AMDGPU Readable";
+    genericName = "GPU monitor";
+    comment = "Readable view of all information about your AMD GPU";
+    exec = "amdgpu-readable";
+    terminal = false;
+    categories = [ "System" "Monitor" ];
+    keywords = [ "amd" "gpu" "radeon" "amdgpu" ];
+  });
+
+  # Tools are appended to the END of PATH, so the user's own versions take precedence.
+  # GUI libraries (and the driver directory on NixOS) go on LD_LIBRARY_PATH.
   postInstall =
     let
-      extra =
+      extraBins =
         lib.optional withAmdSmi rocmPackages.amdsmi
         ++ lib.optional withRgp rgp;
+      args =
+        lib.optionals (extraBins != [ ]) [ "--suffix" "PATH" ":" (lib.makeBinPath extraBins) ]
+        ++ lib.optionals withGui [
+          "--suffix" "LD_LIBRARY_PATH" ":" "${lib.makeLibraryPath guiLibs}:/run/opengl-driver/lib"
+        ];
     in
-    lib.optionalString (extra != [ ]) ''
-      wrapProgram $out/bin/amdgpu-readable \
-        --suffix PATH : ${lib.makeBinPath extra}
+    lib.optionalString (args != [ ]) ''
+      wrapProgram $out/bin/amdgpu-readable ${lib.escapeShellArgs args}
     '';
 
   meta = {
-    description = "Readable view of all information about an AMD GPU (amdgpu_top + sysfs + amd-smi + RGP)";
+    description = "Readable view of all information about an AMD GPU (amdgpu_top + sysfs + amd-smi + RGP), as text or a native window";
     license = lib.licenses.mit;
     platforms = [ "x86_64-linux" "aarch64-linux" ];
     mainProgram = "amdgpu-readable";

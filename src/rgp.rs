@@ -6,7 +6,8 @@
 //!  * lists the captures and opens them in RGP.
 
 use crate::extra;
-use crate::ui::{self, Out};
+use crate::model::{Out, Tone, Value};
+use crate::ui;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
@@ -29,7 +30,6 @@ pub fn rgp_binary() -> Option<PathBuf> {
 fn search_dirs() -> Vec<PathBuf> {
     let mut v = vec![PathBuf::from("/tmp")];
     if let Ok(d) = std::env::var("TMPDIR") { v.push(d.into()); }
-    if let Ok(d) = std::env::var("MESA_VK_TRACE_DIR") { v.push(d.into()); }
     if let Ok(h) = std::env::var("HOME") {
         v.push(Path::new(&h).to_path_buf());
         v.push(Path::new(&h).join("Documents"));
@@ -77,8 +77,8 @@ pub fn section(o: &mut Out, sysfs: &Path) {
     for (name, bins) in BINS {
         let found = bins.iter().find_map(|b| which(b));
         match found {
-            Some(p) => o.kv(name, ui::green(&format!("✔ {}", p.display()))),
-            None => o.kv(name, ui::dim("✘ not installed")),
+            Some(p) => o.toned(name, format!("installed ({})", p.display()), Tone::Ok),
+            None => o.toned(name, "not installed", Tone::Dim),
         }
     }
     if rgp_binary().is_none() {
@@ -91,55 +91,79 @@ pub fn section(o: &mut Out, sysfs: &Path) {
         .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>())
         .unwrap_or_default();
     if icd.iter().any(|n| n.contains("radeon")) {
-        o.kv("Vulkan ICD", ui::green("RADV (Mesa) - supports MESA_VK_TRACE=rgp"));
+        o.toned("Vulkan ICD", "RADV (Mesa) - supports MESA_VK_TRACE=rgp", Tone::Ok);
     } else if !icd.is_empty() {
         o.kv("Vulkan ICD", icd.join(", "));
     }
-    o.kv("MESA_VK_TRACE (env)", std::env::var("MESA_VK_TRACE").unwrap_or_else(|_| ui::dim("not set")));
+    match std::env::var("MESA_VK_TRACE") {
+        Ok(v) => o.kv("MESA_VK_TRACE (env)", v),
+        Err(_) => o.toned("MESA_VK_TRACE (env)", "not set", Tone::Dim),
+    }
 
     let level = extra::read(sysfs.join("power_dpm_force_performance_level")).unwrap_or_default();
     if !level.is_empty() {
-        let ok = level == "profile_peak";
-        o.kv(
-            "Clocks for profiling",
-            if ok {
-                ui::green("profile_peak (fixed clocks ✔)")
-            } else {
-                ui::yellow(&format!("{level} - set profile_peak for reliable results"))
-            },
-        );
-        if !ok {
+        if level == "profile_peak" {
+            o.toned("Clocks for profiling", "profile_peak (fixed clocks)", Tone::Ok);
+        } else {
+            o.toned("Clocks for profiling", format!("{level} - set profile_peak for reliable results"), Tone::Warn);
             o.note(&format!("echo profile_peak | sudo tee {}/power_dpm_force_performance_level", sysfs.display()));
         }
     }
 
     let caps = captures();
     if caps.is_empty() {
-        o.note("no .rgp captures  →  amdgpu-readable rgp capture -- <vulkan-program>");
+        o.note("no .rgp captures  -  run: amdgpu-readable rgp capture -- <vulkan-program>");
     } else {
         o.sub(&format!("Captures .rgp ({})", caps.len()));
-        for c in caps.iter().take(8) {
-            o.raw(format!("    {:<60} {:>9}  {}", c.path.display(), ui::bytes(c.size), ui::dim(&age(c.modified))));
-        }
-        if caps.len() > 8 {
-            o.note(&format!("… and {} older", caps.len() - 8));
+        let rows = caps
+            .iter()
+            .take(12)
+            .map(|c| vec![Value::text(c.path.display().to_string()), Value::text(ui::bytes(c.size)), Value::text(age(c.modified))])
+            .collect();
+        o.table(&["FILE", "SIZE", "AGE"], rows);
+        if caps.len() > 12 {
+            o.note(&format!("... and {} older", caps.len() - 12));
         }
     }
 }
 
-/// `rgp capture -- cmd args…`: runs a program with RADV tracing enabled and prints new files.
-pub fn capture(cmd: &[String]) -> i32 {
+/// How a capture is triggered. Mesa only writes a trace when one of these fires (or F1 on X11).
+#[derive(Default)]
+pub struct CaptureOpts {
+    /// `MESA_VK_TRACE_FRAME`: capture this frame index.
+    pub frame: Option<u32>,
+    /// `MESA_VK_TRACE_PER_SUBMIT`: capture per queue submit (useful for compute-only workloads).
+    pub per_submit: bool,
+    /// `MESA_VK_TRACE_TRIGGER`: capture when this file is created.
+    pub trigger: Option<String>,
+}
+
+const DEFAULT_FRAME: u32 = 100;
+
+/// `rgp capture [--frame N | --per-submit | --trigger FILE] -- cmd args…`: runs a program with
+/// RADV tracing enabled and prints the new files. Per the Mesa docs, traces go to /tmp.
+pub fn capture(o: &CaptureOpts, cmd: &[String]) -> i32 {
     if cmd.is_empty() {
-        eprintln!("usage: amdgpu-readable rgp capture -- <program> [args]");
+        eprintln!("usage: amdgpu-readable rgp capture [--frame N | --per-submit | --trigger FILE] -- <program> [args]");
         return 2;
     }
     let before: std::collections::HashSet<PathBuf> = captures().into_iter().map(|c| c.path).collect();
-    eprintln!("▶ MESA_VK_TRACE=rgp {}", cmd.join(" "));
-    let status = Command::new(&cmd[0])
-        .args(&cmd[1..])
-        .env("MESA_VK_TRACE", "rgp")
-        .status();
-    match status {
+    let mut c = Command::new(&cmd[0]);
+    c.args(&cmd[1..]).env("MESA_VK_TRACE", "rgp");
+    // FRAME and TRIGGER are ignored by Mesa when PER_SUBMIT is enabled.
+    if o.per_submit {
+        c.env("MESA_VK_TRACE_PER_SUBMIT", "1");
+        eprintln!("▶ MESA_VK_TRACE=rgp MESA_VK_TRACE_PER_SUBMIT=1 {}", cmd.join(" "));
+    } else if let Some(t) = &o.trigger {
+        c.env("MESA_VK_TRACE_TRIGGER", t);
+        eprintln!("▶ MESA_VK_TRACE=rgp MESA_VK_TRACE_TRIGGER={t} {}", cmd.join(" "));
+        eprintln!("  create the file to take a capture:  touch {t}");
+    } else {
+        let f = o.frame.unwrap_or(DEFAULT_FRAME);
+        c.env("MESA_VK_TRACE_FRAME", f.to_string());
+        eprintln!("▶ MESA_VK_TRACE=rgp MESA_VK_TRACE_FRAME={f} {}", cmd.join(" "));
+    }
+    match c.status() {
         Ok(s) => eprintln!("program exited: {s}"),
         Err(e) => {
             eprintln!("failed to start {}: {e}", cmd[0]);
@@ -148,8 +172,8 @@ pub fn capture(cmd: &[String]) -> i32 {
     }
     let new: Vec<_> = captures().into_iter().filter(|c| !before.contains(&c.path)).collect();
     if new.is_empty() {
-        eprintln!("No .rgp file was created. Check that the program uses Vulkan through RADV");
-        eprintln!("(see MESA_VK_TRACE_FRAME and MESA_VK_TRACE_TRIGGER in the Mesa RADV documentation).");
+        eprintln!("No .rgp file was created in /tmp. Check that the program renders at least the requested");
+        eprintln!("frame through Vulkan/RADV, or use --trigger FILE / --per-submit.");
         return 1;
     }
     for c in &new {

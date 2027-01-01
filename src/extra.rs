@@ -1,7 +1,8 @@
 //! Data that `amdgpu_top` does not show (or only shows briefly), read straight from sysfs:
 //! DPM tables, power profiles, full hwmon, module parameters, displays with EDID, etc.
 
-use crate::ui::{self, Out};
+use crate::model::{Out, Tone, Value};
+use crate::ui;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -51,36 +52,33 @@ pub fn dpm_tables(o: &mut Out, sysfs: &Path) {
             continue;
         }
         any = true;
-        let line: Vec<String> = rows
-            .iter()
-            .map(|(_, v, act)| if *act { ui::green(&format!("[{v}]")) } else { v.clone() })
-            .collect();
-        o.kv(label, line.join("  "));
+        o.chips(label, rows.into_iter().map(|(_, v, act)| (v, act)).collect());
     }
     if !any {
         o.note("the driver does not expose DPM tables");
     } else {
-        o.note("[brackets] = currently active DPM state");
+        o.note("The highlighted value is the currently active DPM state");
     }
 }
 
 pub fn power_profiles(o: &mut Out, sysfs: &Path) {
     let Some(s) = read(sysfs.join("pp_power_profile_mode")) else { return };
     o.sub("Power profiles (pp_power_profile_mode)");
-    for l in s.lines() {
-        let active = l.contains('*');
-        let l = l.replace('*', " ");
-        let l = format!("    {}", l.trim_end());
-        o.raw(if active { ui::green(&format!("{l}  ◄ active")) } else { l });
-    }
+    let lines = s
+        .lines()
+        .map(|l| {
+            let active = l.contains('*');
+            let l = l.replace('*', " ").trim_end().to_string();
+            if active { (format!("{l}  (active)"), Tone::Ok) } else { (l, Tone::Normal) }
+        })
+        .collect();
+    o.lines(lines);
 }
 
 pub fn overdrive(o: &mut Out, sysfs: &Path) {
     let Some(s) = read(sysfs.join("pp_od_clk_voltage")) else { return };
     o.sub("Overdrive (pp_od_clk_voltage)");
-    for l in s.lines() {
-        o.raw(format!("    {l}"));
-    }
+    o.lines(s.lines().map(|l| (l.to_string(), Tone::Normal)).collect());
 }
 
 /// All hwmon sensors, named by their labels and converted to proper units.
@@ -121,7 +119,7 @@ pub fn hwmon_all(o: &mut Out, sysfs: &Path) {
         }
         o.sub(&format!("hwmon: {name}"));
         for (k, v) in rows {
-            o.raw(format!("    {:<32} {}", k, v));
+            o.kv(&k, v);
         }
     }
 }
@@ -237,7 +235,7 @@ pub fn driver_state(o: &mut Out, sysfs: &Path) {
 pub fn busy_counters(o: &mut Out, sysfs: &Path) {
     for (f, label) in [("gpu_busy_percent", "GPU busy"), ("mem_busy_percent", "Memory busy"), ("vcn_busy_percent", "VCN busy")] {
         if let Some(v) = read_u64(sysfs.join(f)) {
-            o.kv(label, ui::bar(v as f32, 24));
+            o.bar(label, v as f32, None);
         }
     }
 }
@@ -267,10 +265,8 @@ pub fn firmware_dir(o: &mut Out, sysfs: &Path) {
         .collect();
     v.sort();
     o.sub("Firmware (sysfs fw_version)");
-    let rows: Vec<Vec<String>> = std::iter::once(vec!["COMPONENT".into(), "VERSION".into()])
-        .chain(v.into_iter().map(|(n, ver)| vec![n.to_uppercase(), ver]))
-        .collect();
-    o.raw(ui::table(&rows, "    ").trim_end());
+    let rows = v.into_iter().map(|(n, ver)| vec![Value::text(n.to_uppercase()), Value::text(ver)]).collect();
+    o.table(&["COMPONENT", "VERSION"], rows);
 }
 
 pub fn module_params(o: &mut Out) {
@@ -285,16 +281,8 @@ pub fn module_params(o: &mut Out) {
     }
     o.kv_opt("Kernel", read("/proc/sys/kernel/osrelease"));
     o.sub("amdgpu module parameters");
-    // two columns to keep the output compact
-    let half = v.len().div_ceil(2);
-    for i in 0..half {
-        let l = &v[i];
-        let left = format!("{:<30} {:<12}", l.0, l.1);
-        match v.get(i + half) {
-            Some(r) => o.raw(format!("    {left} {:<30} {}", r.0, r.1)),
-            None => o.raw(format!("    {left}")),
-        }
-    }
+    let rows = v.into_iter().map(|(k, val)| vec![Value::text(k), Value::text(val)]).collect();
+    o.table_ext(&["PARAMETER", "VALUE"], rows, true);
 }
 
 pub struct Display {
@@ -404,9 +392,11 @@ pub fn print_displays(o: &mut Out, card_name: &str) {
     }
     for d in list {
         let connected = d.status == "connected";
-        let badge = if connected { ui::green("● connected") } else { ui::dim("○ no signal") };
-        o.sub(&format!("{}  {badge}", d.name));
-        if !connected {
+        o.sub(&d.name);
+        if connected {
+            o.toned("Status", "connected", Tone::Ok);
+        } else {
+            o.toned("Status", "no signal", Tone::Dim);
             continue;
         }
         o.kv("Enabled / DPMS", format!("{} / {}", d.enabled, d.dpms.clone().unwrap_or_else(|| "?".into())));
@@ -432,7 +422,7 @@ pub fn print_displays(o: &mut Out, card_name: &str) {
             let more = d.modes.len().saturating_sub(shown.len());
             let mut s = shown.join("  ");
             if more > 0 {
-                s.push_str(&ui::dim(&format!("  (+{more})")));
+                s.push_str(&format!("  (+{more} more)"));
             }
             o.kv(&format!("Modes ({})", d.modes.len()), s);
         }
@@ -448,7 +438,7 @@ pub fn backlight(o: &mut Out) {
             continue;
         }
         if let (Some(cur), Some(max)) = (read_u64(p.join("actual_brightness")), read_u64(p.join("max_brightness"))) {
-            o.kv(&format!("Backlight ({name})"), ui::bar(cur as f32 * 100.0 / max.max(1) as f32, 24));
+            o.bar(&format!("Backlight ({name})"), cur as f32 * 100.0 / max.max(1) as f32, None);
         }
     }
 }

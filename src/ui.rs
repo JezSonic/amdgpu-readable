@@ -1,6 +1,5 @@
 //! Small helpers for readable formatting: colors, bars, units, sections.
 
-use std::fmt::{Display, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static COLOR: AtomicBool = AtomicBool::new(false);
@@ -51,73 +50,6 @@ pub fn bytes(b: u64) -> String {
 }
 
 pub fn kib(k: u64) -> String { bytes(k * 1024) }
-
-/// Output buffer with helpers for sections and key-value pairs.
-pub struct Out {
-    pub buf: String,
-    pub label_w: usize,
-    /// Sub-section header that is only printed once some content follows it.
-    pending: Option<String>,
-}
-
-impl Out {
-    pub fn new() -> Self {
-        Self { buf: String::with_capacity(16 * 1024), label_w: 26, pending: None }
-    }
-
-    fn flush(&mut self) {
-        if let Some(h) = self.pending.take() {
-            let _ = writeln!(self.buf, "  {}", bold(&h));
-        }
-    }
-
-    /// Appends a finished fragment (e.g. from another `Out`), keeping header order.
-    pub fn append(&mut self, other: &Out) {
-        self.flush();
-        self.buf.push_str(&other.buf);
-    }
-
-    pub fn section(&mut self, title: &str) {
-        self.pending = None;
-        let line = "─".repeat(72usize.saturating_sub(title.chars().count() + 4));
-        let _ = writeln!(self.buf, "\n{} {} {}", dim("──"), cyan(title), dim(&line));
-    }
-
-    pub fn sub(&mut self, title: &str) {
-        self.pending = Some(title.to_string());
-    }
-
-    pub fn kv(&mut self, label: &str, val: impl Display) {
-        self.flush();
-        let _ = writeln!(self.buf, "  {:<w$} {}", dim(label), val, w = self.label_w + ansi_extra(label));
-    }
-
-    pub fn kv_opt<T: Display>(&mut self, label: &str, val: Option<T>) {
-        if let Some(v) = val {
-            self.kv(label, v);
-        }
-    }
-
-    pub fn raw(&mut self, s: impl Display) {
-        self.flush();
-        let _ = writeln!(self.buf, "{s}");
-    }
-
-    pub fn blank(&mut self) {
-        self.pending = None;
-        self.buf.push('\n');
-    }
-
-    pub fn note(&mut self, s: &str) {
-        self.flush();
-        let _ = writeln!(self.buf, "  {}", dim(s));
-    }
-}
-
-/// `dim()` adds ANSI bytes that break `{:<w$}` alignment, so add them to the width.
-fn ansi_extra(label: &str) -> usize {
-    dim(label).chars().count() - label.chars().count()
-}
 
 /// Formats a table: the first row is the header, columns are padded to the widest cell.
 pub fn table(rows: &[Vec<String>], indent: &str) -> String {

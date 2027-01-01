@@ -20,14 +20,22 @@
       apps = forAllSystems (pkgs: {
         default = {
           type = "app";
-          program = "${self.packages.${pkgs.system}.default}/bin/amdgpu-readable";
+          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.default}/bin/amdgpu-readable";
         };
       });
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
-          inputsFrom = [ self.packages.${pkgs.system}.default ];
+          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.default ];
           packages = with pkgs; [ cargo rustc rust-analyzer clippy rocmPackages.amdsmi ];
+          # The GUI loads these at runtime (winit/wgpu use dlopen).
+          shellHook = ''
+            export LD_LIBRARY_PATH="${
+              pkgs.lib.makeLibraryPath (with pkgs; [
+                wayland libxkbcommon vulkan-loader libGL libx11 libxcursor libxi libxrandr libxcb
+              ])
+            }:/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          '';
         };
       });
 
@@ -45,7 +53,16 @@
         {
           options.programs.amdgpu-readable = {
             enable = lib.mkEnableOption "amdgpu-readable (readable view of AMD GPU information)";
-            withRgp = lib.mkEnableOption "Radeon GPU Profiler on the tool's PATH (unfree)";
+            withRgp = lib.mkEnableOption "Radeon GPU Profiler on the tool's PATH (unfree: also needs allowUnfree for \"rgp\")";
+            users = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+              example = [ "alice" ];
+              description = ''
+                Users that get the `video` and `render` groups, which grant access to the GPU device
+                nodes (/dev/dri/*) that the tool reads.
+              '';
+            };
             package = lib.mkOption {
               type = lib.types.package;
               default = self.packages.${pkgs.stdenv.hostPlatform.system}.default.override { withRgp = cfg.withRgp; };
@@ -55,6 +72,9 @@
           };
           config = lib.mkIf cfg.enable {
             environment.systemPackages = [ cfg.package ];
+            # OpenGL/Vulkan userspace drivers (Mesa RADV), needed by the graphical window.
+            hardware.graphics.enable = lib.mkDefault true;
+            users.users = lib.genAttrs cfg.users (_: { extraGroups = [ "video" "render" ]; });
           };
         };
     };

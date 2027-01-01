@@ -1,51 +1,34 @@
 //! amdgpu-readable - a readable version of `amdgpu_top -d` with extra data
-//! (sysfs, EDID, processes, amd-smi, Radeon GPU Profiler).
+//! (sysfs, EDID, processes, amd-smi, Radeon GPU Profiler), as text or as a native window.
 
 mod amdsmi;
+mod collect;
 mod extra;
+#[cfg(feature = "gui")]
+mod gui;
+mod model;
 mod rgp;
+mod text;
 mod ui;
 
+use collect::{Options, SECTIONS};
 use libamdgpu_top::{
-    AMDGPU::{DpmClockRange, DpmClockType, GPU_INFO, MetricsInfo, VIDEO_CAPS::CODEC},
-    DevicePath, PpFeatureMask,
+    DevicePath,
     app::{AppAmdgpuTop, AppOption},
 };
 use std::io::IsTerminal;
 use std::time::{Duration, Instant};
-use ui::Out;
 
-const SECTIONS: &[(&str, &str)] = &[
-    ("overview", "identification and driver"),
-    ("live", "activity, temperatures, power, clocks (live)"),
-    ("gpu", "architecture and compute units"),
-    ("memory", "memory: type, bandwidth, usage"),
-    ("clocks", "DPM tables of all clocks"),
-    ("power", "power profiles and overdrive"),
-    ("metrics", "gpu_metrics (SMU telemetry)"),
-    ("pci", "PCI, link, power state"),
-    ("caches", "caches"),
-    ("media", "video codecs (decode/encode)"),
-    ("ip", "IP blocks (hardware IP + IP discovery)"),
-    ("firmware", "firmware versions"),
-    ("vbios", "VBIOS"),
-    ("displays", "displays, EDID, connector properties"),
-    ("processes", "processes using the GPU (fdinfo)"),
-    ("ras", "ECC/RAS and pp_feature_mask"),
-    ("cpu", "CPU cores (APU)"),
-    ("driver", "driver state and module parameters"),
-    ("amdsmi", "data from amd-smi (AMD SMI)"),
-    ("rgp", "Radeon GPU Profiler"),
-];
-
-struct Opts {
-    index: usize,
-    watch: Option<f32>,
-    only: Option<Vec<String>>,
-    skip: Vec<String>,
-    fast: bool,
-    color: bool,
-    rgp_cmd: Option<Vec<String>>,
+pub struct Opts {
+    pub index: usize,
+    pub watch: Option<f32>,
+    pub only: Option<Vec<String>>,
+    pub skip: Vec<String>,
+    pub fast: bool,
+    pub color: bool,
+    pub gui: bool,
+    pub screenshot: Option<String>,
+    pub rgp_cmd: Option<Vec<String>>,
 }
 
 fn usage() {
@@ -53,20 +36,26 @@ fn usage() {
         "amdgpu-readable - a readable view of ALL information about your AMD GPU
 
 USAGE:
-  amdgpu-readable [options]
+  amdgpu-readable                      open the graphical window (default)
+  amdgpu-readable --text [options]     print everything once, as text in the terminal
   amdgpu-readable rgp list
-  amdgpu-readable rgp capture -- <vulkan-program> [args…]
+  amdgpu-readable rgp capture [--frame N | --per-submit | --trigger FILE] -- <vulkan-program>
   amdgpu-readable rgp open [file.rgp]
 
 OPTIONS:
+  -g, --gui            open the graphical window (this is the default)
+  -t, --text           print text in the terminal instead of opening the window
   -i, --index N        card index (default 0)
-  -w, --watch [SECS]   refresh every SECS seconds (default 1)
-      --only a,b       show only the listed sections
-      --skip a,b       hide the listed sections
-      --fast           do not wait for fdinfo sampling (processes show no usage %)
-      --no-color       disable colors (also implied by NO_COLOR=1 or redirected output)
+  -w, --watch [SECS]   text mode: refresh every SECS seconds (default 1)
+      --only a,b       text mode: show only the listed sections
+      --skip a,b       text mode: hide the listed sections
+      --fast           text mode: do not wait for fdinfo sampling (no usage % for processes)
+      --no-color       text mode: disable colors (also implied by NO_COLOR=1 or a pipe)
       --list-sections  list the sections
-  -h, --help           show this help"
+  -h, --help           show this help
+
+Options that only make sense in the terminal (--watch, --only, --skip, --fast, --no-color) and
+running without a graphical session (no WAYLAND_DISPLAY/DISPLAY) select text mode automatically."
     );
 }
 
@@ -78,9 +67,13 @@ fn parse_args() -> Result<Opts, String> {
         skip: Vec::new(),
         fast: false,
         color: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+        gui: false,
+        screenshot: None,
         rgp_cmd: None,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut explicit: Option<bool> = None; // Some(true) = --gui, Some(false) = --text
+    let mut implies_text = false;
     let mut i = 0;
     let split = |s: &str| s.split(',').map(|x| x.trim().to_lowercase()).collect::<Vec<_>>();
     while i < args.len() {
@@ -90,7 +83,7 @@ fn parse_args() -> Result<Opts, String> {
                 std::process::exit(0);
             }
             "--list-sections" => {
-                for (id, d) in SECTIONS {
+                for (id, _, d) in SECTIONS {
                     println!("{id:<10} {d}");
                 }
                 std::process::exit(0);
@@ -105,17 +98,34 @@ fn parse_args() -> Result<Opts, String> {
                     i += 1;
                 }
                 o.watch = Some(secs.unwrap_or(1.0).max(0.2));
+                implies_text = true;
             }
             "--only" => {
                 i += 1;
                 o.only = Some(split(args.get(i).ok_or("--only needs a list")?));
+                implies_text = true;
             }
             "--skip" => {
                 i += 1;
                 o.skip = split(args.get(i).ok_or("--skip needs a list")?);
+                implies_text = true;
             }
-            "--fast" => o.fast = true,
-            "--no-color" => o.color = false,
+            "--fast" => {
+                o.fast = true;
+                implies_text = true;
+            }
+            "--no-color" => {
+                o.color = false;
+                implies_text = true;
+            }
+            "-g" | "--gui" => explicit = Some(true),
+            "-t" | "--text" | "--cli" => explicit = Some(false),
+            // Developer option: save a screenshot of the GUI to a PNG file and exit.
+            "--screenshot" => {
+                i += 1;
+                o.screenshot = Some(args.get(i).ok_or("--screenshot needs a file name")?.clone());
+                explicit = Some(true);
+            }
             "rgp" => {
                 o.rgp_cmd = Some(args[i + 1..].to_vec());
                 break;
@@ -124,12 +134,35 @@ fn parse_args() -> Result<Opts, String> {
         }
         i += 1;
     }
+    // The window is the default whenever it is built in and a graphical session is available.
+    let have_display = std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+    o.gui = match explicit {
+        Some(v) => v,
+        None => cfg!(feature = "gui") && have_display && !implies_text && o.rgp_cmd.is_none(),
+    };
     for name in o.only.iter().flatten().chain(o.skip.iter()) {
-        if !SECTIONS.iter().any(|(id, _)| id == name) {
+        if !SECTIONS.iter().any(|(id, _, _)| id == name) {
             return Err(format!("unknown section: {name} (see --list-sections)"));
         }
     }
     Ok(o)
+}
+
+/// Opens the card with the given index. Errors are reported as printable messages.
+pub fn open_app(index: usize) -> Result<AppAmdgpuTop, String> {
+    let paths: Vec<DevicePath> = DevicePath::get_device_path_list()
+        .into_iter()
+        .filter(|d| d.is_amdgpu())
+        .collect();
+    let path = paths
+        .get(index)
+        .cloned()
+        .ok_or_else(|| format!("No AMDGPU card with index {index} found ({} detected).", paths.len()))?;
+    let dev = path
+        .init()
+        .map_err(|e| format!("Cannot open {} (code {e}). Do you have access to /dev/dri?", path.render.display()))?;
+    AppAmdgpuTop::new(dev, path, &AppOption::default())
+        .ok_or_else(|| "amdgpu_top failed to initialize the device.".to_string())
 }
 
 fn main() {
@@ -146,8 +179,42 @@ fn main() {
         let code = match cmd.first().map(String::as_str) {
             Some("list") | None => rgp::list(),
             Some("capture") => {
-                let rest: Vec<String> = cmd[1..].iter().skip_while(|a| *a == "--").cloned().collect();
-                rgp::capture(&rest)
+                let mut co = rgp::CaptureOpts::default();
+                let mut rest: &[String] = &cmd[1..];
+                while let Some(first) = rest.first() {
+                    match first.as_str() {
+                        "--" => {
+                            rest = &rest[1..];
+                            break;
+                        }
+                        "--per-submit" => {
+                            co.per_submit = true;
+                            rest = &rest[1..];
+                        }
+                        "--frame" => match rest.get(1).and_then(|v| v.parse().ok()) {
+                            Some(n) => {
+                                co.frame = Some(n);
+                                rest = &rest[2..];
+                            }
+                            None => {
+                                eprintln!("--frame needs a number");
+                                std::process::exit(2);
+                            }
+                        },
+                        "--trigger" => match rest.get(1) {
+                            Some(f) => {
+                                co.trigger = Some(f.clone());
+                                rest = &rest[2..];
+                            }
+                            None => {
+                                eprintln!("--trigger needs a file name");
+                                std::process::exit(2);
+                            }
+                        },
+                        _ => break,
+                    }
+                }
+                rgp::capture(&co, rest)
             }
             Some("open") => rgp::open(cmd.get(1).map(String::as_str)),
             Some(x) => {
@@ -158,34 +225,56 @@ fn main() {
         std::process::exit(code);
     }
 
-    let paths: Vec<DevicePath> = DevicePath::get_device_path_list()
-        .into_iter()
-        .filter(|d| d.is_amdgpu())
-        .collect();
-    let Some(path) = paths.get(opts.index).cloned() else {
-        eprintln!("No AMDGPU card with index {} found ({} detected).", opts.index, paths.len());
-        std::process::exit(1);
-    };
-    let dev = match path.init() {
-        Ok(d) => d,
+    if opts.gui {
+        #[cfg(feature = "gui")]
+        {
+            if let Err(e) = gui::run(opts) {
+                eprintln!("error: {e}");
+                eprintln!("hint: use --text for terminal output; on NixOS run the installed package or `nix-shell`");
+                eprintln!("      (they put the Wayland/X11/Vulkan libraries on LD_LIBRARY_PATH).");
+                std::process::exit(1);
+            }
+            return;
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            eprintln!("error: this build does not include the graphical interface (feature `gui`).");
+            std::process::exit(1);
+        }
+    }
+
+    let mut app = match open_app(opts.index) {
+        Ok(a) => a,
         Err(e) => {
-            eprintln!("Cannot open {} (code {e}). Do you have access to /dev/dri?", path.render.display());
+            eprintln!("{e}");
             std::process::exit(1);
         }
     };
-    let Some(mut app) = AppAmdgpuTop::new(dev, path.clone(), &AppOption::default()) else {
-        eprintln!("amdgpu_top failed to initialize the device.");
-        std::process::exit(1);
-    };
-
     app.update(Duration::ZERO);
+    let started = Instant::now();
+
+    let watching = opts.watch.is_some();
+    let want = |id: &str| -> bool {
+        if opts.skip.iter().any(|s| s == id) {
+            return false;
+        }
+        match &opts.only {
+            Some(list) => list.iter().any(|s| s == id),
+            // amd-smi spawns several Python processes - in watch mode only on request.
+            None => !(watching && id == "amdsmi"),
+        }
+    };
 
     if let Some(secs) = opts.watch {
         let interval = Duration::from_secs_f32(secs);
         loop {
             let t = Instant::now();
-            let text = render(&mut app, &opts, interval, true);
-            print!("\x1b[H\x1b[2J{text}");
+            let mode = format!("refreshing every {:.1}s  (Ctrl+C to quit)", interval.as_secs_f32());
+            let snap = collect::collect(
+                &mut app,
+                &Options { want: &want, fast: false, time: started.elapsed().as_secs_f64(), mode },
+            );
+            print!("\x1b[H\x1b[2J{}", text::render(&snap));
             let _ = std::io::Write::flush(&mut std::io::stdout());
             std::thread::sleep(interval.saturating_sub(t.elapsed()));
             app.update(interval);
@@ -196,643 +285,10 @@ fn main() {
             std::thread::sleep(sample);
             app.update(sample);
         }
-        print!("{}", render(&mut app, &opts, sample, false));
+        let snap = collect::collect(
+            &mut app,
+            &Options { want: &want, fast: opts.fast, time: 0.0, mode: "snapshot".into() },
+        );
+        print!("{}", text::render(&snap));
     }
-}
-
-fn want(opts: &Opts, id: &str, watching: bool) -> bool {
-    if opts.skip.iter().any(|s| s == id) {
-        return false;
-    }
-    match &opts.only {
-        Some(list) => list.iter().any(|s| s == id),
-        // amd-smi spawns several Python processes - in watch mode only on request.
-        None => !(watching && id == "amdsmi"),
-    }
-}
-
-fn render(app: &mut AppAmdgpuTop, opts: &Opts, interval: Duration, watching: bool) -> String {
-    let mut o = Out::new();
-    let drm = app.get_drm_version_struct().map(|d| (d.version_major, d.version_minor, d.version_patchlevel));
-    let card_name = app
-        .device_path
-        .card
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-
-    let title = format!(" {} ", app.device_info.marketing_name);
-    o.raw(format!(
-        "{}{}{}",
-        ui::bold("▌"),
-        ui::cyan(&title),
-        ui::dim(&format!(
-            "  {}  ·  {}",
-            app.device_info.pci_bus,
-            if watching { format!("refreshing every {:.1}s  (Ctrl+C to quit)", interval.as_secs_f32()) } else { "snapshot".into() }
-        ))
-    ));
-
-    for (id, _) in SECTIONS {
-        if !want(opts, id, watching) {
-            continue;
-        }
-        match *id {
-            "overview" => overview(&mut o, app, drm),
-            "live" => live(&mut o, app),
-            "gpu" => gpu(&mut o, app),
-            "memory" => memory(&mut o, app),
-            "clocks" => {
-                o.section("Clocks - DPM tables");
-                extra::dpm_tables(&mut o, &app.device_info.sysfs_path);
-            }
-            "power" => {
-                o.section("Power management");
-                extra::power_profiles(&mut o, &app.device_info.sysfs_path);
-                extra::overdrive(&mut o, &app.device_info.sysfs_path);
-                extra::hwmon_all(&mut o, &app.device_info.sysfs_path);
-            }
-            "metrics" => metrics(&mut o, app),
-            "pci" => {
-                o.section("PCI and bus");
-                extra::pci_details(&mut o, &app.device_info.sysfs_path);
-            }
-            "caches" => caches(&mut o, app),
-            "media" => media(&mut o, app),
-            "ip" => ip(&mut o, app),
-            "firmware" => firmware(&mut o, app),
-            "vbios" => vbios(&mut o, app),
-            "displays" => displays(&mut o, app, &card_name),
-            "processes" => processes(&mut o, app, opts.fast && !watching),
-            "ras" => ras(&mut o, app),
-            "cpu" => cpu(&mut o, app),
-            "driver" => {
-                o.section("Driver");
-                extra::driver_state(&mut o, &app.device_info.sysfs_path);
-                extra::module_params(&mut o);
-            }
-            "amdsmi" => {
-                o.section("AMD SMI (amd-smi)");
-                amdsmi::section(&mut o, &app.device_info.pci_bus.to_string());
-            }
-            "rgp" => {
-                o.section("Radeon GPU Profiler");
-                rgp::section(&mut o, &app.device_info.sysfs_path);
-            }
-            _ => {}
-        }
-    }
-    o.buf
-}
-
-// ───────────────────────────── sections ─────────────────────────────
-
-fn overview(o: &mut Out, app: &AppAmdgpuTop, drm: Option<(i32, i32, i32)>) {
-    let i = &app.device_info;
-    let e = &i.ext_info;
-    o.section("Identification");
-    o.kv("Name", &i.marketing_name);
-    o.kv("Type", if i.is_apu { "APU (integrated)" } else { "dGPU (discrete)" });
-    o.kv("Family / ASIC", format!("{} / {}", e.get_family_name(), i.asic_name));
-    o.kv("Chip class", e.get_chip_class());
-    o.kv_opt("GFX target (LLVM/ROCm)", i.gfx_target_version.as_ref());
-    o.kv("Device ID . Rev ID", format!("{:#06X} . {:#04X}", e.device_id(), e.pci_rev_id()));
-    o.kv("PCI address", i.pci_bus);
-    o.kv("Device nodes", format!("{}  {}", app.device_path.card.display(), app.device_path.render.display()));
-    if let Some((a, b, c)) = drm {
-        o.kv("amdgpu DRM version", format!("{a}.{b}.{c}"));
-    }
-    o.kv_opt("ROCm version", libamdgpu_top::get_rocm_version());
-    o.kv("gpu_metrics support", if i.supports_gpu_metrics { "yes" } else { "no" });
-    if let Some(v) = i.smu_ip_version {
-        o.kv("SMU version (PM)", format!("{}.{}.{}", v.0, v.1, v.2));
-    }
-    o.kv_opt("SMC firmware version", i.smc_fw_version.map(|v| format!("{v:#X}")));
-    if i.has_npu {
-        o.kv("NPU", "yes");
-    }
-}
-
-fn live(o: &mut Out, app: &AppAmdgpuTop) {
-    o.section("Live");
-    let act = &app.stat.activity;
-    for (label, v) in [("GFX", act.gfx), ("Memory (UMC)", act.umc), ("Media (VCN)", act.media)] {
-        if let Some(v) = v {
-            o.kv(label, ui::bar(v as f32, 28));
-        }
-    }
-    extra::busy_counters(o, &app.device_info.sysfs_path);
-
-    let Some(s) = &app.stat.sensors else {
-        o.note("sensors unavailable (card suspended?)");
-        return;
-    };
-    o.blank();
-    o.sub("Clocks");
-    o.kv_opt("GFX (SCLK)", s.sclk.map(|v| format!("{v} MHz (range {}–{})", app.device_info.min_gpu_clk, app.device_info.max_gpu_clk)));
-    o.kv_opt("Memory (MCLK)", s.mclk.map(|v| format!("{v} MHz (range {}–{})", app.device_info.min_mem_clk, app.device_info.max_mem_clk)));
-    for (label, f) in [("Fabric (FCLK)", s.fclk_dpm.clone()), ("SoC (SOCCLK)", DpmClockRange::from_sysfs(DpmClockType::SOCCLK, &s.sysfs_path))] {
-        if let Some(f) = f {
-            o.kv(label, format!("{} MHz (range {}–{})", f.current_mhz, f.min_mhz, f.max_mhz));
-        }
-    }
-
-    o.blank();
-    o.sub("Temperatures");
-    for t in [&s.edge_temp, &s.junction_temp, &s.memory_temp].into_iter().flatten() {
-        let pct = t.critical.map(|c| t.current as f32 * 100.0 / c.max(1) as f32);
-        let cur = format!("{:>3} °C", t.current);
-        let mut v = match pct {
-            Some(p) => ui::by_pct(p, &cur),
-            None => cur,
-        };
-        if let Some(c) = t.critical {
-            v.push_str(&ui::dim(&format!("   critical {c} °C")));
-        }
-        if let Some(c) = t.emergency {
-            v.push_str(&ui::dim(&format!("   emergency {c} °C")));
-        }
-        o.kv(&t.type_.to_string(), v);
-    }
-    o.kv_opt("CPU Tctl", s.tctl.map(|v| format!("{} °C", v / 1000)));
-
-    o.blank();
-    o.sub("Power and voltages");
-    for p in [&s.average_power, &s.input_power].into_iter().flatten() {
-        o.kv(&format!("Power ({})", p.type_), format!("{} W", p.value));
-    }
-    if let Some(c) = &s.power_cap {
-        o.kv("Power limit", format!("{} W  (range {}–{} W, default {} W)", c.current, c.min, c.max, c.default));
-    }
-    o.kv_opt("GFX voltage (VDDGFX)", s.vddgfx.map(|v| format!("{v} mV")));
-    o.kv_opt("NB voltage (VDDNB)", s.vddnb.map(|v| format!("{v} mV")));
-    o.kv_opt("Power profile", s.power_profile.as_ref().map(|p| p.to_string()));
-    o.kv_opt("PCI power state", s.pci_power_state.as_ref());
-
-    if s.fan_rpm.is_some() || s.fan_max_rpm.is_some() {
-        o.blank();
-        o.sub("Fan");
-        if let Some(r) = s.fan_rpm {
-            let pct = s.fan_max_rpm.map(|m| r as f32 * 100.0 / m.max(1) as f32);
-            o.kv("Speed", match pct {
-                Some(p) => format!("{r} RPM  {}", ui::bar(p, 16)),
-                None => format!("{r} RPM"),
-            });
-        }
-        o.kv_opt("Max speed", s.fan_max_rpm.map(|v| format!("{v} RPM")));
-    }
-
-    let links = [
-        ("Current link", &s.current_link),
-        ("DPM min", &s.min_dpm_link),
-        ("DPM max", &s.max_dpm_link),
-        ("Card max", &s.max_gpu_link),
-        ("System max", &s.max_system_link),
-    ];
-    if links.iter().any(|(_, l)| l.is_some()) {
-        o.blank();
-        o.sub("PCIe (per DPM)");
-        for (label, l) in links {
-            if let Some(l) = l {
-                o.kv(label, format!("Gen{} x{}", l.r#gen, l.width));
-            }
-        }
-    }
-}
-
-fn gpu(o: &mut Out, app: &AppAmdgpuTop) {
-    let i = &app.device_info;
-    let e = &i.ext_info;
-    o.section("Architecture and compute");
-    o.kv("Shader Engines (SE)", e.max_se());
-    o.kv("Shader Arrays / SE", e.max_sa_per_se());
-    let (hi, lo) = (e.get_max_good_cu_per_sa(), e.get_min_good_cu_per_sa());
-    if hi != lo {
-        o.kv("CU / SA", format!("{hi} and {lo} (uneven - some CUs disabled)"));
-    } else {
-        o.kv("CU / SA", hi);
-    }
-    o.kv("Compute Units (active)", e.cu_active_number());
-    let rop = e.calc_rop_count();
-    o.kv(
-        if i.asic_name.rbplus_allowed() { "Render Backends+ (RB+)" } else { "Render Backends (RB)" },
-        format!("{} ({rop} ROP)", e.rb_pipes()),
-    );
-    o.blank();
-    o.kv("GPU clock", format!("{}–{} MHz", i.min_gpu_clk, i.max_gpu_clk));
-    o.kv_opt("GPU clock (OC max)", i.max_od_gpu_clk.map(|v| format!("{v} MHz")));
-    o.kv("FP32 peak", format!("{} GFLOPS", e.peak_gflops()));
-    o.kv("Peak fill rate", format!("{} GP/s", rop * i.max_gpu_clk / 1000));
-    o.kv("TMUs (approx.)", format!("{} (4/CU)", e.cu_active_number() * 4));
-}
-
-fn memory(o: &mut Out, app: &AppAmdgpuTop) {
-    let i = &app.device_info;
-    let e = &i.ext_info;
-    o.section("Memory");
-    o.kv("Type", e.get_vram_type());
-    o.kv("Bus width", format!("{}-bit", e.vram_bit_width));
-    o.kv_opt("Vendor", i.memory_vendor.as_ref());
-    o.kv("Memory clock", format!("{}–{} MHz", i.min_mem_clk, i.max_mem_clk));
-    o.kv_opt("Memory clock (OC max)", i.max_od_mem_clk.map(|v| format!("{v} MHz")));
-    o.kv("Peak bandwidth", format!("{} GB/s", e.peak_memory_bw_gb()));
-    o.kv("Resizable BAR", if i.resizable_bar { ui::green("enabled") } else { ui::yellow("disabled") });
-    o.kv("ECC", if i.ecc_memory { "yes" } else { "no" });
-    o.blank();
-
-    let m = &app.stat.vram_usage.0;
-    let mut rows = vec![vec!["POOL".into(), "USED".into(), "".into(), "USABLE".into(), "TOTAL".into(), "MAX ALLOCATION".into()]];
-    for (label, h) in [("VRAM", &m.vram), ("CPU-visible VRAM", &m.cpu_accessible_vram), ("GTT (system memory)", &m.gtt)] {
-        let pct = h.heap_usage as f32 * 100.0 / h.usable_heap_size.max(1) as f32;
-        rows.push(vec![
-            label.into(),
-            ui::bytes(h.heap_usage),
-            ui::bar(pct, 14),
-            ui::bytes(h.usable_heap_size),
-            ui::bytes(h.total_heap_size),
-            ui::bytes(h.max_allocation),
-        ]);
-    }
-    o.raw(ui::table(&rows, "  ").trim_end());
-    o.blank();
-    extra::extra_memory(o, &i.sysfs_path);
-}
-
-fn metrics(o: &mut Out, app: &AppAmdgpuTop) {
-    o.section("gpu_metrics (SMU telemetry)");
-    let Some(m) = &app.stat.metrics else {
-        o.note("not available on this card/driver");
-        return;
-    };
-    let Some(h) = m.get_header() else {
-        o.note("unrecognized table format");
-        return;
-    };
-    o.kv("Table version", format!("v{}.{}  ({} B)", h.format_revision, h.content_revision, h.structure_size));
-
-    // v1 reports °C and W, v2+ report centi-°C and mW.
-    let v1 = h.format_revision == 1;
-    let t = move |v: u16| if v1 { format!("{v} °C") } else { format!("{:.1} °C", v as f32 / 100.0) };
-    let w16 = move |v: u16| if v1 { format!("{v} W") } else { format!("{:.2} W", v as f32 / 1000.0) };
-    let w32 = move |v: u32| if v1 { format!("{v} W") } else { format!("{:.2} W", v as f32 / 1000.0) };
-    let mhz = |v: u16| format!("{v} MHz");
-    macro_rules! clk {
-        ($label:expr, $get:ident) => {
-            if let Some(v) = m.$get() {
-                if !v.is_max() && v >= 20 { o.kv($label, mhz(v)); }
-            }
-        };
-    }
-    let pct = |v: u16| ui::bar(v as f32, 20);
-    let mv = |v: u16| format!("{v} mV");
-    let ma = |v: u16| format!("{v} mA");
-
-    macro_rules! line {
-        ($label:expr, $get:ident, $fmt:expr) => {
-            if let Some(v) = m.$get() {
-                if !v.is_max() { o.kv($label, ($fmt)(v)); }
-            }
-        };
-    }
-    macro_rules! list {
-        ($label:expr, $get:ident, $fmt:expr) => {
-            if let Some(v) = m.$get() {
-                let v: Vec<String> = v.into_iter().filter(|x| *x != u16::MAX).map($fmt).collect();
-                if !v.is_empty() { o.kv($label, v.join("  ")); }
-            }
-        };
-    }
-
-    o.sub("Temperatures");
-    line!("Edge", get_temperature_edge, t);
-    line!("Hotspot", get_temperature_hotspot, t);
-    line!("Memory", get_temperature_mem, t);
-    line!("VR GFX", get_temperature_vrgfx, t);
-    line!("VR SoC", get_temperature_vrsoc, t);
-    line!("VR Mem", get_temperature_vrmem, t);
-    line!("GFX", get_temperature_gfx, t);
-    line!("SoC", get_temperature_soc, t);
-    line!("Skin", get_temperature_skin, t);
-    list!("CPU cores", get_temperature_core, t);
-    list!("L3", get_temperature_l3, t);
-    line!("GFX (average)", get_average_temperature_gfx, t);
-    line!("SoC (average)", get_average_temperature_soc, t);
-
-    o.sub("Activity");
-    line!("GFX", get_average_gfx_activity, pct);
-    line!("UMC (memory)", get_average_umc_activity, pct);
-    line!("Multimedia", get_average_mm_activity, pct);
-    list!("IPU/NPU", get_average_ipu_activity, pct);
-    list!("CPU cores C0", get_average_core_c0_activity, |v: u16| format!("{:.0}%", v as f32 / 100.0));
-    line!("DRAM reads", get_average_dram_reads, |v: u16| format!("{v} MB/s"));
-    line!("DRAM writes", get_average_dram_writes, |v: u16| format!("{v} MB/s"));
-
-    o.sub("Power");
-    line!("Socket (average)", get_average_socket_power, w32);
-    line!("Socket (current)", get_current_socket_power, w16);
-    line!("CPU", get_average_cpu_power, w16);
-    line!("SoC", get_average_soc_power, w16);
-    line!("GFX", get_average_gfx_power, w16);
-    line!("GFX (32-bit)", get_average_gfx_power_u32, w32);
-    line!("APU", get_average_apu_power, w32);
-    line!("dGPU", get_average_dgpu_power, w32);
-    line!("System", get_average_sys_power, w16);
-    line!("All cores", get_average_all_core_power, w32);
-    list!("CPU cores", get_average_core_power, w16);
-    line!("STAPM limit", get_stapm_power_limit, w16);
-    line!("Current STAPM limit", get_current_stapm_power_limit, w16);
-
-    o.sub("Voltages and currents");
-    line!("SoC", get_voltage_soc, mv);
-    line!("GFX", get_voltage_gfx, mv);
-    line!("Memory", get_voltage_mem, mv);
-    line!("CPU (average)", get_average_cpu_voltage, mv);
-    line!("SoC (average)", get_average_soc_voltage, mv);
-    line!("GFX (average)", get_average_gfx_voltage, mv);
-    line!("CPU current", get_average_cpu_current, ma);
-    line!("SoC current", get_average_soc_current, ma);
-    line!("GFX current", get_average_gfx_current, ma);
-
-    o.sub("Clocks");
-    clk!("GFX (average)", get_average_gfxclk_frequency);
-    clk!("SoC (average)", get_average_socclk_frequency);
-    clk!("UCLK (average)", get_average_uclk_frequency);
-    clk!("FCLK (average)", get_average_fclk_frequency);
-    clk!("VCLK (average)", get_average_vclk_frequency);
-    clk!("DCLK (average)", get_average_dclk_frequency);
-    clk!("VCLK1 (average)", get_average_vclk1_frequency);
-    clk!("DCLK1 (average)", get_average_dclk1_frequency);
-    clk!("VPE (average)", get_average_vpeclk_frequency);
-    clk!("GFX (current)", get_current_gfxclk);
-    clk!("SoC (current)", get_current_socclk);
-    clk!("UCLK (current)", get_current_uclk);
-    clk!("FCLK (current)", get_current_fclk);
-    clk!("VCLK (current)", get_current_vclk);
-    clk!("DCLK (current)", get_current_dclk);
-    list!("CPU cores", get_current_coreclk, mhz);
-    list!("L3", get_current_l3clk, mhz);
-    clk!("CPU core max", get_current_core_maxfreq);
-    clk!("GFX max", get_current_gfx_maxfreq);
-
-    o.sub("Fan and PCIe");
-    line!("Speed", get_current_fan_speed, |v: u16| format!("{v} RPM"));
-    if let Some(v) = m.get_fan_pwm() { if v != 0 && !v.is_max() { o.kv("PWM", v); } }
-    line!("PCIe width", get_pcie_link_width, |v: u16| format!("x{v}"));
-    line!("PCIe speed", get_pcie_link_speed, |v: u16| format!("{:.1} GT/s", v as f32 / 10.0));
-
-    o.sub("Throttling");
-    if let Some(ts) = m.get_throttle_status_info() {
-        if ts.is_zero() {
-            o.kv("Status", ui::green("no limits active"));
-        } else {
-            o.kv("Active limits", ui::yellow(&format!("{:?}", ts.get_all_throttler_type())));
-        }
-    }
-    for (label, v) in [
-        ("Residency PROCHOT", m.get_throttle_residency_prochot()),
-        ("Residency SPL", m.get_throttle_residency_spl()),
-        ("Residency FPPT", m.get_throttle_residency_fppt()),
-        ("Residency SPPT", m.get_throttle_residency_sppt()),
-        ("Residency THM core", m.get_throttle_residency_thm_core()),
-        ("Residency THM GFX", m.get_throttle_residency_thm_gfx()),
-        ("Residency THM SoC", m.get_throttle_residency_thm_soc()),
-    ] {
-        if let Some(v) = v {
-            o.kv(label, v);
-        }
-    }
-    line!("System clock counter", get_system_clock_counter, |v: u64| v.to_string());
-}
-
-/// In gpu_metrics tables the type's maximum value means "unsupported".
-trait Max {
-    fn is_max(&self) -> bool;
-}
-macro_rules! impl_max { ($($t:ty),*) => { $(impl Max for $t { fn is_max(&self) -> bool { *self == <$t>::MAX || *self == u16::MAX as $t } })* } }
-impl_max!(u16, u32, u64);
-
-fn caches(o: &mut Out, app: &AppAmdgpuTop) {
-    let i = &app.device_info;
-    o.section("Caches");
-    o.kv("L1 (per CU)", format!("{} KiB", i.l1_cache_size_kib_per_cu));
-    if i.gl1_cache_size_kib_per_sa > 0 {
-        o.kv("GL1 (per SA)", format!("{} KiB", i.gl1_cache_size_kib_per_sa));
-    }
-    o.kv("L2", format!("{} KiB  ({} banks)", i.total_l2_cache_size_kib, i.actual_num_tcc_blocks));
-    if i.total_l3_cache_size_mib > 0 {
-        o.kv("L3 (Infinity Cache)", format!("{} MiB", i.total_l3_cache_size_mib));
-    }
-}
-
-fn media(o: &mut Out, app: &AppAmdgpuTop) {
-    let i = &app.device_info;
-    o.section("Video codecs");
-    let (Some(dec), Some(enc)) = (&i.decode, &i.encode) else {
-        o.note("no codec information");
-        return;
-    };
-    let f = |c: Option<(u32, u32)>| -> String {
-        match c {
-            Some((w, h)) => format!("{w}×{h}"),
-            None => ui::dim("—"),
-        }
-    };
-    let mut rows = vec![vec!["CODEC".into(), "DECODE".into(), "ENCODE".into()]];
-    for (codec, d, e) in [
-        (CODEC::MPEG2, dec.mpeg2.map(|c| (c.max_width, c.max_height)), enc.mpeg2.map(|c| (c.max_width, c.max_height))),
-        (CODEC::MPEG4, dec.mpeg4.map(|c| (c.max_width, c.max_height)), enc.mpeg4.map(|c| (c.max_width, c.max_height))),
-        (CODEC::VC1, dec.vc1.map(|c| (c.max_width, c.max_height)), enc.vc1.map(|c| (c.max_width, c.max_height))),
-        (CODEC::MPEG4_AVC, dec.mpeg4_avc.map(|c| (c.max_width, c.max_height)), enc.mpeg4_avc.map(|c| (c.max_width, c.max_height))),
-        (CODEC::HEVC, dec.hevc.map(|c| (c.max_width, c.max_height)), enc.hevc.map(|c| (c.max_width, c.max_height))),
-        (CODEC::JPEG, dec.jpeg.map(|c| (c.max_width, c.max_height)), enc.jpeg.map(|c| (c.max_width, c.max_height))),
-        (CODEC::VP9, dec.vp9.map(|c| (c.max_width, c.max_height)), enc.vp9.map(|c| (c.max_width, c.max_height))),
-        (CODEC::AV1, dec.av1.map(|c| (c.max_width, c.max_height)), enc.av1.map(|c| (c.max_width, c.max_height))),
-    ] {
-        rows.push(vec![codec.to_string(), f(d), f(e)]);
-    }
-    o.raw(ui::table(&rows, "  ").trim_end());
-}
-
-fn ip(o: &mut Out, app: &AppAmdgpuTop) {
-    let i = &app.device_info;
-    o.section("IP blocks");
-    let mut rows = vec![vec!["BLOCK".into(), "COUNT".into(), "VERSION".into(), "QUEUES".into()]];
-    for h in &i.hw_ip_info_list {
-        rows.push(vec![
-            h.ip_type.to_string(),
-            h.count.to_string(),
-            format!("{}.{}", h.info.hw_ip_version_major, h.info.hw_ip_version_minor),
-            h.info.num_queues().to_string(),
-        ]);
-    }
-    o.sub("Hardware IP (ioctl)");
-    o.raw(ui::table(&rows, "    ").trim_end());
-
-    for die in &i.ip_die_entries {
-        o.sub(&format!("IP discovery, die {}", die.die_id));
-        let mut rows = vec![vec!["IP".into(), "INST.".into(), "VERSION".into()]];
-        for ip in &die.ip_hw_ids {
-            let Some(first) = ip.instances.first() else { continue };
-            rows.push(vec![
-                ip.hw_id.to_string(),
-                ip.instances.len().to_string(),
-                format!("{}.{}.{}", first.major, first.minor, first.revision),
-            ]);
-        }
-        // two columns side by side to keep the output short
-        let half = rows.len().div_ceil(2).max(2);
-        let (a, b) = rows.split_at(half);
-        let left = ui::table(a, "    ");
-        let right = ui::table(&std::iter::once(rows[0].clone()).chain(b.iter().cloned()).collect::<Vec<_>>(), "");
-        let (ll, rl): (Vec<_>, Vec<_>) = (left.lines().collect(), right.lines().collect());
-        let lw = ll.iter().map(|l| ui::visible_len(l)).max().unwrap_or(0);
-        for (n, l) in ll.iter().enumerate() {
-            let pad = " ".repeat(lw.saturating_sub(ui::visible_len(l)) + 4);
-            match (n, rl.get(n)) {
-                (_, Some(r)) if b.len() > 0 => o.raw(format!("{l}{pad}{r}")),
-                _ => o.raw(l),
-            }
-        }
-    }
-}
-
-fn firmware(o: &mut Out, app: &AppAmdgpuTop) {
-    let i = &app.device_info;
-    o.section("Firmware");
-    let mut rows = vec![vec!["COMPONENT".into(), "VERSION".into(), "FEATURE".into()]];
-    for fw in &i.fw_versions {
-        if fw.version == 0 {
-            continue;
-        }
-        let mec2 = (fw.ip_instance, fw.index) == (0, 1) && fw.fw_type.to_string() == "GFX_MEC";
-        let name = if mec2 { "GFX_MEC2".to_string() } else { fw.fw_type.to_string() };
-        rows.push(vec![name, format!("{:#X}", fw.version), fw.feature.to_string()]);
-    }
-    o.raw(ui::table(&rows, "  ").trim_end());
-    o.blank();
-    extra::firmware_dir(o, &i.sysfs_path);
-}
-
-fn vbios(o: &mut Out, app: &AppAmdgpuTop) {
-    o.section("VBIOS");
-    match &app.device_info.vbios {
-        Some(v) => {
-            o.kv("Name", &v.name);
-            o.kv("Part number", &v.pn);
-            o.kv("Version", &v.ver);
-            o.kv("Date", &v.date);
-            o.kv("Size", ui::bytes(v.size as u64));
-        }
-        None => o.note("no VBIOS data"),
-    }
-}
-
-fn displays(o: &mut Out, app: &AppAmdgpuTop, card_name: &str) {
-    o.section("Displays");
-    extra::print_displays(o, card_name);
-    extra::backlight(o);
-
-    // Connector properties from libdrm (active modes, max bpc, VRR, HDCP…)
-    let interesting = [
-        "max bpc", "vrr_capable", "Colorspace", "Broadcast RGB", "link-status", "audio",
-        "scaling mode", "panel orientation", "abm level", "content type", "Content Protection",
-        "HDCP Content Type", "underscan", "non-desktop", "privacy-screen sw-state",
-    ];
-    for c in libamdgpu_top::connector_info(&app.device_path) {
-        if c.connection.to_string() != "Connected" {
-            continue;
-        }
-        let mut shown = Vec::new();
-        for (p, v) in &c.mode_props {
-            if !interesting.contains(&p.name.as_str()) {
-                continue;
-            }
-            let val = p
-                .enums
-                .iter()
-                .find(|e| e.value as u64 == *v)
-                .map(|e| format!("{:?}", e.name()).trim_matches('"').to_string())
-                .unwrap_or_else(|| v.to_string());
-            shown.push(format!("{}={}", p.name, val));
-        }
-        if !shown.is_empty() {
-            o.sub(&format!("Properties of {}-{} (libdrm)", c.connector_type, c.connector_type_id));
-            for chunk in shown.chunks(3) {
-                o.raw(format!("    {}", chunk.join("   ")));
-            }
-        }
-    }
-}
-
-fn processes(o: &mut Out, app: &AppAmdgpuTop, fast: bool) {
-    o.section("Processes using the GPU (fdinfo)");
-    let procs = &app.stat.fdinfo.proc_usage;
-    if procs.is_empty() {
-        o.note("no visible process is using the card");
-        return;
-    }
-    let pct = |v: i64| if fast { ui::dim("—") } else { format!("{v}%") };
-    let mut rows = vec![vec![
-        "PID".into(), "PROCESS".into(), "VRAM".into(), "GTT".into(), "GFX".into(), "COMPUTE".into(), "DMA".into(), "MEDIA".into(), "CPU".into(),
-    ]];
-    let mut list: Vec<_> = procs.iter().collect();
-    list.sort_by_key(|p| std::cmp::Reverse((p.usage.gfx + p.usage.compute, p.usage.vram_usage)));
-    for p in list {
-        let u = &p.usage;
-        rows.push(vec![
-            p.pid.to_string(),
-            p.name.clone(),
-            ui::kib(u.vram_usage),
-            ui::kib(u.gtt_usage),
-            pct(u.gfx),
-            pct(u.compute),
-            pct(u.dma),
-            pct(u.media.max(u.vcn_unified)),
-            pct(u.cpu),
-        ]);
-    }
-    o.raw(ui::table(&rows, "  ").trim_end());
-}
-
-fn ras(o: &mut Out, app: &AppAmdgpuTop) {
-    o.section("ECC / RAS");
-    o.kv("Memory ECC", if app.device_info.ecc_memory { "yes" } else { "no" });
-    if let Some(e) = &app.stat.memory_error_count {
-        o.kv("UMC errors (corrected)", e.corrected);
-        o.kv("UMC errors (uncorrected)", e.uncorrected);
-    }
-    let mask = PpFeatureMask::get_all_enabled_feature();
-    if !mask.is_empty() {
-        o.sub("pp_feature_mask - enabled power management features");
-        let s = format!("{mask:?}");
-        let names: Vec<String> = s
-            .trim_matches(|c| c == '[' || c == ']')
-            .split(',')
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
-            .collect();
-        for chunk in names.chunks(3) {
-            o.raw(format!("    {}", chunk.iter().map(|n| format!("{n:<32}")).collect::<String>().trim_end()));
-        }
-    }
-}
-
-fn cpu(o: &mut Out, app: &AppAmdgpuTop) {
-    let Some(s) = &app.stat.sensors else { return };
-    if s.all_cpu_core_freq_info.is_empty() {
-        return;
-    }
-    o.section("CPU cores (APU)");
-    let mut rows = vec![vec!["CORE".into(), "MIN".into(), "CURRENT".into(), "MAX".into(), "".into()]];
-    for f in &s.all_cpu_core_freq_info {
-        let pct = f.cur as f32 * 100.0 / f.max.max(1) as f32;
-        rows.push(vec![
-            format!("{}", f.core_id),
-            format!("{} MHz", f.min),
-            format!("{} MHz", f.cur),
-            format!("{} MHz", f.max),
-            ui::bar(pct, 12),
-        ]);
-    }
-    o.raw(ui::table(&rows, "  ").trim_end());
 }
