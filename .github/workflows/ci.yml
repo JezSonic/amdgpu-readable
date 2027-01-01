@@ -28,4 +28,5 @@ jobs:
             git config --global --add safe.directory /src
             make -f .copr/Makefile srpm outdir=/out
             rpmbuild --rebuild /out/*.src.rpm --define "_rpmdir /out/rpms"
+            cargo test --locked --no-default-features
           '

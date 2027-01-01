@@ -1,0 +1,12 @@
+[Unit]
+Description=amdgpu-readable GPU control socket
+
+[Socket]
+ListenStream=/run/amdgpu-readable.sock
+SocketMode=0660
+SocketUser=root
+# Members of this group can change fan, power and overclocking settings.
+SocketGroup=amdgpu-readable
+
+[Install]
+WantedBy=sockets.target

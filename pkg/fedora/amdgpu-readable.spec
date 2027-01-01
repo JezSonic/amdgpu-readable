@@ -4,9 +4,9 @@ Name:           amdgpu-readable
 Version:        %{?pkg_version}%{!?pkg_version:0.1.0}
 Release:        1%{?dist}
 Summary:        Readable view of all information about an AMD GPU
-# Licenses of the statically linked Rust crates are not listed here; this spec is meant for COPR
-# and release assets, not for inclusion in the Fedora repositories.
-License:        MIT
+# amdgpu-sysfs (LGPL-3.0-or-later) is linked in statically. The licenses of the other Rust crates are
+# not listed here; this spec is meant for COPR and release assets, not for the Fedora repositories.
+License:        MIT AND LGPL-3.0-or-later
 URL:            https://github.com/JezSonic/amdgpu-readable
 Source0:        %{name}-%{version}.tar.gz
 
@@ -17,6 +17,10 @@ BuildRequires:  pkgconfig
 BuildRequires:  pkgconfig(libdrm)
 BuildRequires:  pkgconfig(libdrm_amdgpu)
 BuildRequires:  desktop-file-utils
+BuildRequires:  systemd-rpm-macros
+
+Requires(pre):  shadow-utils
+%{?systemd_requires}
 
 # The window loads these at runtime (winit/wgpu use dlopen), so rpm cannot detect them.
 Requires:       libdrm
@@ -37,6 +41,10 @@ and charts, a page for every section, search) or as text in the terminal. It bui
 libamdgpu_top and adds data from sysfs, EDID, per-process usage, amd-smi and the Radeon GPU
 Profiler.
 
+It can also control the GPU (fan curves, power limits, overclocking) through a small root daemon
+that is shipped disabled: enable it with `systemctl enable --now amdgpu-readable.socket
+amdgpu-readable.service` and add your user to the `amdgpu-readable` group.
+
 %prep
 %autosetup -n %{name}-%{version}
 
@@ -48,9 +56,24 @@ cargo build --release --locked
 install -Dm755 target/release/%{name} %{buildroot}%{_bindir}/%{name}
 install -Dm644 pkg/%{name}.desktop %{buildroot}%{_datadir}/applications/%{name}.desktop
 install -Dm644 res/%{name}.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
+install -Dm644 pkg/systemd/%{name}.service %{buildroot}%{_unitdir}/%{name}.service
+install -Dm644 pkg/systemd/%{name}.socket %{buildroot}%{_unitdir}/%{name}.socket
 
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
+
+%pre
+getent group amdgpu-readable >/dev/null || groupadd -r amdgpu-readable
+exit 0
+
+%post
+%systemd_post %{name}.socket %{name}.service
+
+%preun
+%systemd_preun %{name}.socket %{name}.service
+
+%postun
+%systemd_postun_with_restart %{name}.socket %{name}.service
 
 %files
 %license LICENSE
@@ -58,6 +81,8 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_bindir}/%{name}
 %{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
+%{_unitdir}/%{name}.service
+%{_unitdir}/%{name}.socket
 
 %changelog
 * Fri Jan 01 2027 amdgpu-readable contributors - %{version}-1

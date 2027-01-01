@@ -73,6 +73,44 @@ installed package or `nix-shell`; they put the Wayland/X11/Vulkan libraries on `
 A plain `cargo build` binary started outside such a shell fails with *"The wayland library could
 not be loaded"*.
 
+### Fan control, power limits and overclocking
+
+The window has a **Control** group with *Fan control*, *Power & performance* and *Overclocking*
+pages, modelled on [LACT](https://github.com/ilya-zlobintsev/LACT):
+
+* **Fan:** automatic, a fixed speed, or a temperature curve you edit with a live preview. The curve is
+  either kept in the GPU firmware (RDNA 3 and newer) or run in software by the daemon, which only
+  slows the fan down after the temperature has stayed low for a few seconds.
+* **Power & performance:** performance level, power profile, allowed DPM levels and the power limit.
+* **Overclocking:** core/memory clocks, voltage (offset) and clock offsets, within the limits the GPU
+  reports.
+
+Writing to the GPU needs root, so the window never does it directly. A small **control daemon**
+(`amdgpu-readable daemon`, run by systemd) listens on a unix socket that only members of the
+`amdgpu-readable` group can use; the window and `amdgpu-readable ctl` send it requests. The daemon
+validates everything against the limits the GPU reports, applies it, can save it so it is restored
+at boot, and keeps the software fan curve running.
+
+Safety measures: invalid or out-of-range values are rejected before anything is written; fan curves
+must not slow down as it gets hotter and must give at least 60% at 85 °C; if the GPU gets to the
+emergency temperature, the temperature cannot be read or anything fails, the daemon gives the fan
+back to the firmware; it does the same when it stops (`ExecStopPost`), even after a crash.
+
+`ctl` works from a terminal too:
+
+```sh
+amdgpu-readable ctl caps                 # what this GPU allows, with limits (no daemon needed)
+amdgpu-readable ctl status
+echo '{"power_cap_w": 180}' | amdgpu-readable ctl apply - --persist
+amdgpu-readable ctl reset                # stock settings, forget saved ones
+```
+
+Not every GPU supports everything: integrated GPUs have no fan or power-limit controls, and
+overclocking needs the kernel parameter `amdgpu.ppfeaturemask=0xffffffff` (on NixOS:
+`programs.amdgpu-readable.control.overdrive = true`). The pages explain what is missing on your
+GPU. The write paths were tested against a simulated sysfs tree; please be careful on real hardware
+and report problems.
+
 ### Radeon GPU Profiler
 
 In the window, the *Radeon GPU Profiler* page is a control panel: buttons to open RGP, the Developer
@@ -128,7 +166,9 @@ amdgpu-readable.nixosModules.default
 {
   programs.amdgpu-readable = {
     enable = true;
-    users = [ "your-user" ];   # adds the `video` and `render` groups
+    users = [ "your-user" ];   # adds the `video` and `render` groups (and the control group)
+    control.enable = true;     # fan curves, power limits, overclocking (root daemon, see above)
+    # control.overdrive = true; # adds amdgpu.ppfeaturemask=0xffffffff, needed for overclocking
     # withRgp = true;          # Radeon GPU Profiler on PATH (unfree, see below)
   };
 }
@@ -141,6 +181,8 @@ What the module sets up for you, and what you still need:
 | The program with its Wayland/X11/Vulkan/GL runtime libraries | `programs.amdgpu-readable.enable` (the package wraps `LD_LIBRARY_PATH`) |
 | `amd-smi` for the *AMD SMI* section | bundled in the package (`rocmPackages.amdsmi`), appended to the end of `PATH` |
 | Mesa OpenGL/Vulkan drivers (RADV) for the window | the module sets `hardware.graphics.enable = true` (as a default) |
+| Fan / power / overclocking controls | `programs.amdgpu-readable.control.enable = true` (systemd socket + service) and your user in `users` |
+| Overclocking | `programs.amdgpu-readable.control.overdrive = true` (kernel parameter, needs a reboot) |
 | Access to `/dev/dri/*` | `programs.amdgpu-readable.users = [ "you" ]` (groups `video`, `render`) |
 | The `amdgpu` kernel driver | standard on NixOS for AMD GPUs (`services.xserver.videoDrivers = [ "amdgpu" ]` is only needed for X11 sessions) |
 | Radeon GPU Profiler (optional) | `withRgp = true` **and** allow the unfree package, see below (the module builds with *your* nixpkgs config) |
@@ -168,6 +210,8 @@ Every GitHub release has ready-made RPMs for Fedora 43 and 44 attached:
 ```sh
 sudo dnf install ./amdgpu-readable-*.fc43.x86_64.rpm
 ```
+
+The control daemon ships disabled: `sudo systemctl enable --now amdgpu-readable.socket amdgpu-readable.service`, then add your user to the `amdgpu-readable` group and log in again.
 
 A COPR repository can be set up as well; see [docs/PACKAGING.md](docs/PACKAGING.md) (this also
 explains why the package is not, and cannot be pushed automatically to, RPM Fusion).
@@ -197,5 +241,7 @@ cargo build --release
 
 ## License
 
-MIT - see [LICENSE](LICENSE). The project builds on `libamdgpu_top` and `libdrm_amdgpu_sys`
-(both MIT) by Umio Yasuno.
+MIT - see [LICENSE](LICENSE). Third-party components, notably the LGPL-licensed `amdgpu-sysfs`
+crate, are listed in [THIRD_PARTY.md](THIRD_PARTY.md). The project builds on `libamdgpu_top` and
+`libdrm_amdgpu_sys` (both MIT) by Umio Yasuno, and its control features follow the approach of
+[LACT](https://github.com/ilya-zlobintsev/LACT) (MIT).

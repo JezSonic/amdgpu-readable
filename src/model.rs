@@ -38,10 +38,6 @@ impl Value {
         Self::Text(vec![Span { text: s.into(), tone }])
     }
 
-    pub fn spans(spans: Vec<(String, Tone)>) -> Self {
-        Self::Text(spans.into_iter().map(|(text, tone)| Span { text, tone }).collect())
-    }
-
     pub fn bar(pct: f32, text: Option<String>) -> Self {
         Self::Bar { pct: pct.clamp(0.0, 100.0), text }
     }
@@ -100,7 +96,6 @@ pub struct Section {
 /// A headline figure for the GUI dashboard.
 #[derive(Clone, Debug)]
 pub struct Tile {
-    pub key: String,
     pub label: String,
     pub value: String,
     pub detail: String,
@@ -171,11 +166,6 @@ impl Out {
     pub fn sub(&mut self, title: &str) {
         self.finish_group();
         self.pending_title = Some(title.to_string());
-    }
-
-    pub fn blank(&mut self) {
-        self.finish_group();
-        self.pending_title = None;
     }
 
     pub fn kv_v(&mut self, label: &str, value: Value) {

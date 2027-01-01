@@ -1,0 +1,29 @@
+[Unit]
+Description=amdgpu-readable GPU control daemon (fan curves, power limits, overclocking)
+Requires=amdgpu-readable.socket
+After=amdgpu-readable.socket
+
+[Service]
+ExecStart=/usr/bin/amdgpu-readable daemon
+# Whatever happens to the daemon, never leave the fan in manual mode.
+ExecStopPost=/usr/bin/amdgpu-readable daemon --restore-fans
+StateDirectory=amdgpu-readable
+Restart=on-failure
+RestartSec=2
+
+# Hardening. Writing to /sys needs root but no capabilities; do not enable
+# ProtectKernelTunables (it would make /sys read-only).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

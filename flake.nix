@@ -60,6 +60,8 @@
         { config, lib, pkgs, ... }:
         let
           cfg = config.programs.amdgpu-readable;
+          ctl = cfg.control;
+          bin = "${cfg.package}/bin/amdgpu-readable";
         in
         {
           options.programs.amdgpu-readable = {
@@ -71,7 +73,23 @@
               example = [ "alice" ];
               description = ''
                 Users that get the `video` and `render` groups, which grant access to the GPU device
-                nodes (/dev/dri/*) that the tool reads.
+                nodes (/dev/dri/*) that the tool reads. With `control.enable` they also join the
+                control group and may change fan, power and overclocking settings.
+              '';
+            };
+            control = {
+              enable = lib.mkEnableOption ''
+                the GPU control daemon: fan curves, power limits and overclocking (a root service
+                behind a group-restricted unix socket, like LACT)
+              '';
+              group = lib.mkOption {
+                type = lib.types.str;
+                default = "amdgpu-readable";
+                description = "Group whose members may talk to the control daemon.";
+              };
+              overdrive = lib.mkEnableOption ''
+                overclocking support by booting with `amdgpu.ppfeaturemask=0xffffffff` (required
+                for the overclocking page; it also enables other driver features, see the kernel docs)
               '';
             };
             package = lib.mkOption {
@@ -82,12 +100,64 @@
               description = "The amdgpu-readable package to install.";
             };
           };
-          config = lib.mkIf cfg.enable {
-            environment.systemPackages = [ cfg.package ];
-            # OpenGL/Vulkan userspace drivers (Mesa RADV), needed by the graphical window.
-            hardware.graphics.enable = lib.mkDefault true;
-            users.users = lib.genAttrs cfg.users (_: { extraGroups = [ "video" "render" ]; });
-          };
+
+          config = lib.mkIf cfg.enable (lib.mkMerge [
+            {
+              environment.systemPackages = [ cfg.package ];
+              # OpenGL/Vulkan userspace drivers (Mesa RADV), needed by the graphical window.
+              hardware.graphics.enable = lib.mkDefault true;
+              users.users = lib.genAttrs cfg.users (_: {
+                extraGroups = [ "video" "render" ] ++ lib.optional ctl.enable ctl.group;
+              });
+            }
+
+            (lib.mkIf ctl.enable {
+              users.groups.${ctl.group} = { };
+
+              systemd.sockets.amdgpu-readable = {
+                description = "amdgpu-readable GPU control socket";
+                wantedBy = [ "sockets.target" ];
+                socketConfig = {
+                  ListenStream = "/run/amdgpu-readable.sock";
+                  SocketMode = "0660";
+                  SocketUser = "root";
+                  SocketGroup = ctl.group;
+                };
+              };
+
+              systemd.services.amdgpu-readable = {
+                description = "amdgpu-readable GPU control daemon (fan curves, power limits, overclocking)";
+                requires = [ "amdgpu-readable.socket" ];
+                after = [ "amdgpu-readable.socket" ];
+                wantedBy = [ "multi-user.target" ];
+                serviceConfig = {
+                  ExecStart = "${bin} daemon";
+                  # Whatever happens to the daemon, never leave the fan in manual mode.
+                  ExecStopPost = "${bin} daemon --restore-fans";
+                  StateDirectory = "amdgpu-readable";
+                  Restart = "on-failure";
+                  RestartSec = 2;
+                  # Hardening. Writing to /sys needs root but no capabilities; ProtectKernelTunables
+                  # must stay off because it would make /sys read-only.
+                  NoNewPrivileges = true;
+                  ProtectSystem = "strict";
+                  ProtectHome = true;
+                  PrivateTmp = true;
+                  ProtectKernelModules = true;
+                  ProtectControlGroups = true;
+                  RestrictAddressFamilies = "AF_UNIX";
+                  RestrictNamespaces = true;
+                  LockPersonality = true;
+                  MemoryDenyWriteExecute = true;
+                  SystemCallArchitectures = "native";
+                };
+              };
+            })
+
+            (lib.mkIf ctl.overdrive {
+              boot.kernelParams = [ "amdgpu.ppfeaturemask=0xffffffff" ];
+            })
+          ]);
         };
     };
 }

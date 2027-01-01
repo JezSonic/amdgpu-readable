@@ -712,8 +712,8 @@ fn dashboard(app: &AppAmdgpuTop) -> (Vec<Tile>, Vec<(String, f64)>, Vec<ChartSpe
     let gfx = act.gfx.map(|v| v as f64).or(busy);
 
     let mut tiles = Vec::new();
-    let mut tile = |key: &str, label: &str, value: String, detail: String, pct: Option<f32>| {
-        tiles.push(Tile { key: key.into(), label: label.into(), value, detail, pct });
+    let mut tile = |_id: &str, label: &str, value: String, detail: String, pct: Option<f32>| {
+        tiles.push(Tile { label: label.into(), value, detail, pct });
     };
 
     if let Some(g) = gfx {

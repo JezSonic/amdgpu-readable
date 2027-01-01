@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+mod control_pages;
+
 const HISTORY_SECS: f64 = 120.0;
 
 // ───────────────────────────── worker thread ─────────────────────────────
@@ -197,6 +199,7 @@ const SERIES_COLORS: [Color32; 10] = [
 enum Page {
     Dashboard,
     Section(String),
+    Control(control_pages::ControlPage),
 }
 
 struct GuiApp {
@@ -216,6 +219,7 @@ struct GuiApp {
     palette: Palette,
     error: Option<String>,
     rgp: RgpUi,
+    control: control_pages::ControlUi,
     // screenshot mode (developer option)
     shot: Option<String>,
     shot_page: Option<Page>,
@@ -521,7 +525,7 @@ const DASH_CHARTS: [&str; 5] = ["activity", "clocks", "temps", "power", "memory"
 /// Charts shown on the gpu_metrics page, in this order.
 const METRIC_CHARTS: [&str; 7] = ["core_power", "core_temp", "core_clock", "vcn_clock", "soc_clocks", "voltage", "fan"];
 
-fn page_content(ui: &mut egui::Ui, app: &GuiApp, rgp_ui: &mut RgpUi) {
+fn page_content(ui: &mut egui::Ui, app: &GuiApp, rgp_ui: &mut RgpUi, control_ui: &mut control_pages::ControlUi) {
     let p = &app.palette;
     let q = app.search.trim().to_lowercase();
 
@@ -563,6 +567,10 @@ fn page_content(ui: &mut egui::Ui, app: &GuiApp, rgp_ui: &mut RgpUi) {
 
     match &app.page {
         Page::Dashboard => dashboard(ui, app),
+        Page::Control(pg) => {
+            let bdf = snap.subtitle.split_whitespace().next().unwrap_or("").to_string();
+            control_pages::show(ui, p, control_ui, *pg, &bdf);
+        }
         Page::Section(id) => {
             let sec = snap.sections.iter().find(|s| &s.id == id).or_else(|| app.extras.get(id));
             let title = SECTIONS.iter().find(|(i, _, _)| i == id).map(|(_, t, _)| *t).unwrap_or("");
@@ -878,7 +886,7 @@ impl eframe::App for GuiApp {
             }
         }
 
-        egui::Panel::top("top").show_inside(ui, |ui| {
+        egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let (title, sub) = match &self.snapshot {
@@ -920,10 +928,15 @@ impl eframe::App for GuiApp {
             ui.add_space(8.0);
         });
 
-        egui::Panel::left("nav").exact_size(230.0).resizable(false).show_inside(ui, |ui| {
+        egui::Panel::left("nav").exact_size(230.0).resizable(false).show(ui, |ui| {
             ui.add_space(10.0);
             ui.label(RichText::new("OVERVIEW").small().strong().color(p.dim));
             ui.selectable_value(&mut self.page, Page::Dashboard, "Dashboard");
+            ui.add_space(8.0);
+            ui.label(RichText::new("CONTROL").small().strong().color(p.dim));
+            for (pg, _, title) in control_pages::ControlPage::ALL {
+                ui.selectable_value(&mut self.page, Page::Control(pg), title);
+            }
             ui.add_space(8.0);
             ui.label(RichText::new("DETAILS").small().strong().color(p.dim));
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
@@ -941,14 +954,16 @@ impl eframe::App for GuiApp {
         });
 
         let mut rgp_ui = std::mem::take(&mut self.rgp);
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        let mut control_ui = std::mem::take(&mut self.control);
+        egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
                 ui.add_space(8.0);
-                page_content(ui, self, &mut rgp_ui);
+                page_content(ui, self, &mut rgp_ui, &mut control_ui);
                 ui.add_space(24.0);
             });
         });
         self.rgp = rgp_ui;
+        self.control = control_ui;
 
         // Developer option: --screenshot FILE
         self.frames += 1;
@@ -956,7 +971,7 @@ impl eframe::App for GuiApp {
             if self.snapshot.as_ref().is_some_and(|s| s.time >= 10.0) && !self.shot_requested {
                 self.shot_requested = true;
                 ctx.request_screenshot(move |img| {
-                    let (w, h) = (img.size()[0] as u32, img.size()[1] as u32);
+                    let (w, h) = (img.resolution()[0] as u32, img.resolution()[1] as u32);
                     let bytes: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
                     if let Some(buf) = image::RgbaImage::from_raw(w, h, bytes) {
                         let _ = buf.save(&path);
@@ -981,6 +996,9 @@ pub fn run(opts: Opts) -> Result<(), String> {
     let _ = cmd_tx.send(Cmd::Extra("rgp"));
 
     let page = match std::env::var("AMDGPU_READABLE_PAGE") {
+        Ok(id) if control_pages::ControlPage::from_id(&id).is_some() => {
+            Page::Control(control_pages::ControlPage::from_id(&id).unwrap_or(control_pages::ControlPage::Fan))
+        }
         Ok(id) if SECTIONS.iter().any(|(s, _, _)| *s == id) => Page::Section(id),
         _ => Page::Dashboard,
     };
@@ -1003,6 +1021,7 @@ pub fn run(opts: Opts) -> Result<(), String> {
         palette,
         error: None,
         rgp: RgpUi::default(),
+        control: control_pages::ControlUi::default(),
         shot: opts.screenshot.clone(),
         shot_page: opts.screenshot.as_ref().map(|_| page.clone()),
         frames: 0,

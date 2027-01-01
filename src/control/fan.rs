@@ -106,6 +106,7 @@ impl SoftFan {
         self.current
     }
 
+    #[cfg(test)]
     pub fn current(&self) -> f32 {
         self.current
     }
