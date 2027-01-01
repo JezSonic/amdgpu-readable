@@ -35,17 +35,46 @@ The signing and COPR-API steps have not been exercised against a real key/projec
 
 ## COPR (a `dnf copr enable` repository)
 
-1. Create a COPR project (Fedora 43, 44 and rawhide; architecture x86_64) and **enable
-   "Internet access during builds"** in its settings: the spec runs `cargo build`, which downloads
-   crates.
-2. Either
-   - **webhook route:** add a package with source type **SCM**, clone URL
-     `https://github.com/JezSonic/amdgpu-readable.git`, committish `main`, spec
-     `pkg/fedora/amdgpu-readable.spec`, and *Build SRPM with* **`make srpm`** (COPR then runs
-     `.copr/Makefile`). Copy the project's custom webhook URL (Settings -> Integrations) into the
-     `COPR_WEBHOOK_URL` secret; or
-   - **API route:** set the `COPR_API_*` secrets and the `COPR_PROJECT` variable; the release
-     workflow uploads the SRPM itself, no package definition is needed beyond creating the project.
+One-time setup (steps verified against the COPR documentation and `copr-cli --help`):
+
+1. Create a Fedora account at <https://accounts.fedoraproject.org> and log in to
+   <https://copr.fedorainfracloud.org> with it.
+2. Open <https://copr.fedorainfracloud.org/api/>, copy the generated config into `~/.config/copr`
+   and install the client (`sudo dnf install copr-cli`, or `nix shell nixpkgs#copr-cli`).
+3. Create the project. **Internet access during builds is off by default and must be enabled**,
+   because the spec runs `cargo build`, which downloads crates:
+
+   ```sh
+   copr-cli create amdgpu-readable \
+     --chroot fedora-43-x86_64 --chroot fedora-44-x86_64 --chroot fedora-rawhide-x86_64 \
+     --enable-net on \
+     --description "Readable view of all information about an AMD GPU (native window + terminal)" \
+     --instructions "sudo dnf copr enable <user>/amdgpu-readable && sudo dnf install amdgpu-readable"
+   ```
+
+4. Add the package. The `make srpm` method runs `.copr/Makefile` from the repository (COPR calls
+   `make -f .copr/Makefile srpm outdir=<dir> spec=<spec>`), which is what this project provides:
+
+   ```sh
+   copr-cli add-package-scm amdgpu-readable \
+     --name amdgpu-readable \
+     --clone-url https://github.com/JezSonic/amdgpu-readable.git \
+     --commit main \
+     --spec pkg/fedora/amdgpu-readable.spec \
+     --method make_srpm \
+     --webhook-rebuild on
+   ```
+
+5. Connect CI (pick **one** route, see the table above):
+   - **Webhook:** in the project, open *Settings -> Integrations* and take the *custom webhook* URL,
+     which has the form `https://copr.fedorainfracloud.org/webhooks/custom/<ID>/<UUID>/amdgpu-readable/`
+     (the last part is the package name; the package must exist). Store it as the repository
+     secret `COPR_WEBHOOK_URL`. COPR rebuilds the package from `main` when the release workflow
+     POSTs to it. Publish releases from `main` after bumping `version` in `Cargo.toml`.
+   - **API token:** store the values from step 2 as `COPR_API_LOGIN`, `COPR_API_USERNAME` and
+     `COPR_API_TOKEN`, and the project (`<user>/amdgpu-readable`) as the variable `COPR_PROJECT`.
+     The release workflow then uploads the SRPM itself. The token expires after about half a year
+     and has to be renewed.
 
 Users then install with:
 
