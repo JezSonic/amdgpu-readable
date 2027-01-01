@@ -3,6 +3,7 @@
 
 mod amdsmi;
 mod collect;
+mod control;
 mod extra;
 #[cfg(feature = "gui")]
 mod gui;
@@ -29,6 +30,7 @@ pub struct Opts {
     pub gui: bool,
     pub screenshot: Option<String>,
     pub rgp_cmd: Option<Vec<String>>,
+    pub sub_cmd: Option<(String, Vec<String>)>,
 }
 
 fn usage() {
@@ -41,6 +43,8 @@ USAGE:
   amdgpu-readable rgp list
   amdgpu-readable rgp capture [--frame N | --per-submit | --trigger FILE] -- <vulkan-program>
   amdgpu-readable rgp open [file.rgp]
+  amdgpu-readable ctl <caps|apply|status|reset|...>   fan/power/overclocking (see `ctl --help`)
+  amdgpu-readable daemon                              the privileged control daemon (root)
 
 OPTIONS:
   -g, --gui            open the graphical window (this is the default)
@@ -70,6 +74,7 @@ fn parse_args() -> Result<Opts, String> {
         gui: false,
         screenshot: None,
         rgp_cmd: None,
+        sub_cmd: None,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut explicit: Option<bool> = None; // Some(true) = --gui, Some(false) = --text
@@ -130,6 +135,10 @@ fn parse_args() -> Result<Opts, String> {
                 o.rgp_cmd = Some(args[i + 1..].to_vec());
                 break;
             }
+            "daemon" | "ctl" => {
+                o.sub_cmd = Some((args[i].clone(), args[i + 1..].to_vec()));
+                break;
+            }
             other => return Err(format!("unknown option: {other} (see --help)")),
         }
         i += 1;
@@ -138,7 +147,7 @@ fn parse_args() -> Result<Opts, String> {
     let have_display = std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
     o.gui = match explicit {
         Some(v) => v,
-        None => cfg!(feature = "gui") && have_display && !implies_text && o.rgp_cmd.is_none(),
+        None => cfg!(feature = "gui") && have_display && !implies_text && o.rgp_cmd.is_none() && o.sub_cmd.is_none(),
     };
     for name in o.only.iter().flatten().chain(o.skip.iter()) {
         if !SECTIONS.iter().any(|(id, _, _)| id == name) {
@@ -174,6 +183,14 @@ fn main() {
         }
     };
     ui::set_color(opts.color);
+
+    if let Some((name, rest)) = &opts.sub_cmd {
+        let code = match name.as_str() {
+            "daemon" => control::cli::daemon_cmd(rest),
+            _ => control::cli::ctl_cmd(rest, opts.index),
+        };
+        std::process::exit(code);
+    }
 
     if let Some(cmd) = &opts.rgp_cmd {
         let code = match cmd.first().map(String::as_str) {
