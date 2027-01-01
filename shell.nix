@@ -2,6 +2,6 @@
 pkgs.mkShell {
   nativeBuildInputs = with pkgs; [ cargo rustc pkg-config gcc ];
   buildInputs = with pkgs; [ libdrm ];
-  # opcjonalnie, dla sekcji amd-smi i rgp:
+  # optional, for the amd-smi and rgp sections:
   #   nix shell nixpkgs#rocmPackages.amdsmi nixpkgs#rgp
 }

@@ -1,5 +1,5 @@
-//! Integracja z `amd-smi` (AMD SMI). Wywołujemy CLI z `--json` i pokazujemy tylko to,
-//! co faktycznie zwróciło (pola `N/A` są pomijane – na wielu APU prawie wszystko jest N/A).
+//! Integration with `amd-smi` (AMD SMI). We call the CLI with `--json` and only show what it
+//! actually returned (`N/A` fields are skipped - on many APUs almost everything is N/A).
 
 use crate::ui::{self, Out};
 use serde_json::Value;
@@ -23,12 +23,12 @@ fn run_json(bin: &str, sub: &str, bdf: &str) -> Option<Value> {
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    // amd-smi potrafi wypisać ostrzeżenia przed JSON-em.
+    // amd-smi may print warnings before the JSON document.
     let start = text.find(|c| c == '{' || c == '[')?;
     serde_json::from_str(&text[start..]).ok()
 }
 
-/// Wyciąga dane jednego GPU z typowych kształtów odpowiedzi amd-smi.
+/// Extracts a single GPU's data from the response shapes amd-smi is known to use.
 fn gpu_entry(v: Value) -> Option<Value> {
     let arr = match v {
         Value::Object(mut m) => match m.remove("gpu_data") {
@@ -67,7 +67,7 @@ fn scalar(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(if *b { "tak".into() } else { "nie".into() }),
+        Value::Bool(b) => Some(if *b { "yes".into() } else { "no".into() }),
         Value::Object(m) if m.contains_key("value") && m.len() <= 2 => {
             let val = scalar(&m["value"])?;
             match m.get("unit").and_then(|u| u.as_str()) {
@@ -79,7 +79,18 @@ fn scalar(v: &Value) -> Option<String> {
     }
 }
 
-/// Rekurencyjnie drukuje drzewo, zwracając, ile linii faktycznie wypisano.
+/// Prints one nested value under a header, but only if it contains anything but N/A.
+fn print_child(o: &mut Out, header: String, val: &Value, depth: usize, pad: &str) -> usize {
+    let mut probe = Out::new();
+    if print_tree(&mut probe, val, depth + 1) == 0 {
+        return 0;
+    }
+    o.raw(format!("  {pad}{}", ui::bold(&header)));
+    o.buf.push_str(&probe.buf);
+    1 + probe.buf.lines().count()
+}
+
+/// Recursively prints the tree and returns how many lines were actually written.
 fn print_tree(o: &mut Out, v: &Value, depth: usize) -> usize {
     let pad = "  ".repeat(depth);
     let mut count = 0;
@@ -89,20 +100,13 @@ fn print_tree(o: &mut Out, v: &Value, depth: usize) -> usize {
                 if is_na(val) {
                     continue;
                 }
-                if let Some(s) = scalar(val) {
-                    if is_na(&Value::String(s.clone())) {
-                        continue;
+                match scalar(val) {
+                    Some(s) if is_na(&Value::String(s.clone())) => {}
+                    Some(s) => {
+                        o.raw(format!("  {pad}{:<28} {s}", ui::dim(&humanize(k))));
+                        count += 1;
                     }
-                    o.raw(format!("  {pad}{:<28} {s}", ui::dim(&humanize(k))));
-                    count += 1;
-                } else {
-                    // Najpierw sprawdź, czy poddrzewo w ogóle coś ma.
-                    let mut probe = Out::new();
-                    if print_tree(&mut probe, val, depth + 1) > 0 {
-                        o.raw(format!("  {pad}{}", ui::bold(&humanize(k))));
-                        o.buf.push_str(&probe.buf);
-                        count += 1 + probe.buf.lines().count();
-                    }
+                    None => count += print_child(o, humanize(k), val, depth, &pad),
                 }
             }
         }
@@ -111,16 +115,12 @@ fn print_tree(o: &mut Out, v: &Value, depth: usize) -> usize {
                 if is_na(val) {
                     continue;
                 }
-                if let Some(s) = scalar(val) {
-                    o.raw(format!("  {pad}{:<28} {s}", ui::dim(&format!("[{i}]"))));
-                    count += 1;
-                } else {
-                    let mut probe = Out::new();
-                    if print_tree(&mut probe, val, depth + 1) > 0 {
-                        o.raw(format!("  {pad}{}", ui::bold(&format!("[{i}]"))));
-                        o.buf.push_str(&probe.buf);
-                        count += 1 + probe.buf.lines().count();
+                match scalar(val) {
+                    Some(s) => {
+                        o.raw(format!("  {pad}{:<28} {s}", ui::dim(&format!("[{i}]"))));
+                        count += 1;
                     }
+                    None => count += print_child(o, format!("[{i}]"), val, depth, &pad),
                 }
             }
         }
@@ -131,23 +131,23 @@ fn print_tree(o: &mut Out, v: &Value, depth: usize) -> usize {
 
 pub fn section(o: &mut Out, bdf: &str) {
     let Some(bin) = binary() else {
-        o.note("amd-smi nie znaleziono w PATH (nix shell nixpkgs#rocmPackages.amdsmi, albo ustaw AMDSMI_BIN)");
+        o.note("amd-smi not found in PATH (nix shell nixpkgs#rocmPackages.amdsmi, or set AMDSMI_BIN)");
         return;
     };
     if let Ok(out) = Command::new(&bin).arg("version").env("NO_COLOR", "1").output() {
         let t = String::from_utf8_lossy(&out.stdout);
         if let Some(line) = t.lines().find(|l| l.contains("AMDSMI")) {
-            // Bierzemy tylko wersję narzędzia i biblioteki, reszta (uname) jest szumem.
+            // Keep only the tool and library versions; the rest (uname) is noise.
             let short: Vec<&str> = line.split('|').take(2).map(|s| s.trim()).collect();
-            o.kv("Wersja", short.join("  |  "));
+            o.kv("Version", short.join("  |  "));
         }
     }
     let mut shown_any = false;
     for (sub, title) in [
-        ("static", "Statyczne (amd-smi static)"),
-        ("metric", "Metryki (amd-smi metric)"),
+        ("static", "Static (amd-smi static)"),
+        ("metric", "Metrics (amd-smi metric)"),
         ("firmware", "Firmware (amd-smi firmware)"),
-        ("process", "Procesy (amd-smi process)"),
+        ("process", "Processes (amd-smi process)"),
     ] {
         let Some(v) = run_json(&bin, sub, bdf).and_then(gpu_entry) else {
             continue;
@@ -158,10 +158,10 @@ pub fn section(o: &mut Out, bdf: &str) {
             o.append(&sec);
             shown_any = true;
         } else {
-            o.note(&format!("{title}: wszystkie pola N/A na tej karcie"));
+            o.note(&format!("{title}: every field is N/A on this card"));
         }
     }
     if !shown_any {
-        o.note("amd-smi nie zwrócił żadnych danych dla tej karty");
+        o.note("amd-smi returned no data for this card");
     }
 }

@@ -1,5 +1,5 @@
 {
-  description = "amdgpu-readable – czytelny podgląd wszystkich informacji o karcie AMD";
+  description = "amdgpu-readable - a readable view of all information about an AMD GPU";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -10,8 +10,8 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      # Wariant z Radeon GPU Profilerem (unfree) to `.override { withRgp = true; }`
-      # albo opcja programs.amdgpu-readable.withRgp w module NixOS.
+      # The variant with Radeon GPU Profiler (unfree) is `.override { withRgp = true; }`
+      # or the programs.amdgpu-readable.withRgp option of the NixOS module.
       packages = forAllSystems (pkgs: rec {
         amdgpu-readable = pkgs.callPackage ./package.nix { };
         default = amdgpu-readable;
@@ -44,13 +44,13 @@
         in
         {
           options.programs.amdgpu-readable = {
-            enable = lib.mkEnableOption "amdgpu-readable (czytelny podgląd karty AMD)";
-            withRgp = lib.mkEnableOption "Radeon GPU Profiler w PATH narzędzia (unfree)";
+            enable = lib.mkEnableOption "amdgpu-readable (readable view of AMD GPU information)";
+            withRgp = lib.mkEnableOption "Radeon GPU Profiler on the tool's PATH (unfree)";
             package = lib.mkOption {
               type = lib.types.package;
               default = self.packages.${pkgs.stdenv.hostPlatform.system}.default.override { withRgp = cfg.withRgp; };
               defaultText = lib.literalExpression "amdgpu-readable.packages.<system>.default";
-              description = "Pakiet amdgpu-readable do zainstalowania.";
+              description = "The amdgpu-readable package to install.";
             };
           };
           config = lib.mkIf cfg.enable {

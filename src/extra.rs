@@ -1,5 +1,5 @@
-//! Dane, których `amdgpu_top` nie pokazuje (albo pokazuje skrótowo), czytane prosto z sysfs:
-//! tabele DPM, profile mocy, pełny hwmon, parametry modułu, wyświetlacze z EDID itd.
+//! Data that `amdgpu_top` does not show (or only shows briefly), read straight from sysfs:
+//! DPM tables, power profiles, full hwmon, module parameters, displays with EDID, etc.
 
 use crate::ui::{self, Out};
 use std::fs;
@@ -20,7 +20,7 @@ fn read_u64(p: impl AsRef<Path>) -> Option<u64> {
     }
 }
 
-/// Tabela `pp_dpm_*`: wiersze `N: 635Mhz *` → (indeks, MHz, aktywny).
+/// Parses a `pp_dpm_*` table: lines like `1: 635Mhz *` become (index, value, active).
 fn parse_dpm(s: &str) -> Vec<(u32, String, bool)> {
     s.lines()
         .filter_map(|l| {
@@ -35,7 +35,7 @@ fn parse_dpm(s: &str) -> Vec<(u32, String, bool)> {
 pub fn dpm_tables(o: &mut Out, sysfs: &Path) {
     let tables = [
         ("pp_dpm_sclk", "GFX (SCLK)"),
-        ("pp_dpm_mclk", "Pamięć (MCLK)"),
+        ("pp_dpm_mclk", "Memory (MCLK)"),
         ("pp_dpm_fclk", "Fabric (FCLK)"),
         ("pp_dpm_socclk", "SoC (SOCCLK)"),
         ("pp_dpm_dcefclk", "Display (DCEFCLK)"),
@@ -58,20 +58,20 @@ pub fn dpm_tables(o: &mut Out, sysfs: &Path) {
         o.kv(label, line.join("  "));
     }
     if !any {
-        o.note("sterownik nie udostępnia tabel DPM");
+        o.note("the driver does not expose DPM tables");
     } else {
-        o.note("[w nawiasach] = aktualnie aktywny stan DPM");
+        o.note("[brackets] = currently active DPM state");
     }
 }
 
 pub fn power_profiles(o: &mut Out, sysfs: &Path) {
     let Some(s) = read(sysfs.join("pp_power_profile_mode")) else { return };
-    o.sub("Profile mocy (pp_power_profile_mode)");
+    o.sub("Power profiles (pp_power_profile_mode)");
     for l in s.lines() {
         let active = l.contains('*');
         let l = l.replace('*', " ");
         let l = format!("    {}", l.trim_end());
-        o.raw(if active { ui::green(&format!("{l}  ◄ aktywny")) } else { l });
+        o.raw(if active { ui::green(&format!("{l}  ◄ active")) } else { l });
     }
 }
 
@@ -83,7 +83,7 @@ pub fn overdrive(o: &mut Out, sysfs: &Path) {
     }
 }
 
-/// Wszystkie czujniki z hwmon (nazwy wg etykiet), z przeliczeniem na jednostki.
+/// All hwmon sensors, named by their labels and converted to proper units.
 pub fn hwmon_all(o: &mut Out, sysfs: &Path) {
     let Ok(dir) = fs::read_dir(sysfs.join("hwmon")) else { return };
     for hw in dir.flatten() {
@@ -98,10 +98,10 @@ pub fn hwmon_all(o: &mut Out, sysfs: &Path) {
         names.sort();
         for f in &names {
             let Some((prefix, kind)) = hwmon_kind(f) else { continue };
-            let Some(raw) = read_u64_signed(p.join(f)) else { continue };
+            let Some(raw) = read_i64(p.join(f)) else { continue };
             let label = read(p.join(format!("{prefix}_label")));
             let what = match kind {
-                "temp" => format!("{}", raw as f64 / 1000.0) + " °C",
+                "temp" => format!("{} °C", raw as f64 / 1000.0),
                 "in" => format!("{raw} mV"),
                 "freq" => format!("{:.0} MHz", raw as f64 / 1e6),
                 "power" => format!("{:.2} W", raw as f64 / 1e6),
@@ -126,13 +126,13 @@ pub fn hwmon_all(o: &mut Out, sysfs: &Path) {
     }
 }
 
-fn read_u64_signed(p: PathBuf) -> Option<i64> {
+fn read_i64(p: PathBuf) -> Option<i64> {
     read(p)?.parse().ok()
 }
 
 fn hwmon_kind(f: &str) -> Option<(String, &'static str)> {
     let (prefix, suffix) = f.rsplit_once('_')?;
-    // tylko wartości liczbowe, bez *_label itp.
+    // numeric values only, no *_label and the like
     if !matches!(
         suffix,
         "input" | "average" | "cap" | "cap_max" | "cap_min" | "cap_default" | "crit" | "crit_hyst"
@@ -161,23 +161,23 @@ pub fn pci_details(o: &mut Out, sysfs: &Path) {
     if let (Some(v), Some(d)) = (svid, sdid) {
         o.kv("Subsystem (OEM)", format!("{v:04x}:{d:04x}  {}", oem_name(v)));
     }
-    o.kv_opt("Rewizja", read(sysfs.join("revision")));
-    o.kv_opt("Klasa PCI", read(sysfs.join("class")));
+    o.kv_opt("Revision", read(sysfs.join("revision")));
+    o.kv_opt("PCI class", read(sysfs.join("class")));
     let link = |cur_s: &str, cur_w: &str| -> Option<String> {
         Some(format!("{} x{}", read(sysfs.join(cur_s))?, read(sysfs.join(cur_w))?))
     };
-    o.kv_opt("Łącze PCIe (aktualne)", link("current_link_speed", "current_link_width"));
-    o.kv_opt("Łącze PCIe (maks. karty)", link("max_link_speed", "max_link_width"));
-    o.kv_opt("Węzeł NUMA", read(sysfs.join("numa_node")));
-    o.kv_opt("Lokalne CPU", read(sysfs.join("local_cpulist")));
-    o.kv_opt("Grupa IOMMU", fs::read_link(sysfs.join("iommu_group")).ok().and_then(|p| {
+    o.kv_opt("PCIe link (current)", link("current_link_speed", "current_link_width"));
+    o.kv_opt("PCIe link (card max)", link("max_link_speed", "max_link_width"));
+    o.kv_opt("NUMA node", read(sysfs.join("numa_node")));
+    o.kv_opt("Local CPUs", read(sysfs.join("local_cpulist")));
+    o.kv_opt("IOMMU group", fs::read_link(sysfs.join("iommu_group")).ok().and_then(|p| {
         p.file_name().map(|n| n.to_string_lossy().to_string())
     }));
-    o.kv_opt("Maska DMA (bity)", read(sysfs.join("dma_mask_bits")));
-    o.kv_opt("Boot VGA", read(sysfs.join("boot_vga")).map(|v| if v == "1" { "tak".into() } else { "nie".to_string() }));
+    o.kv_opt("DMA mask (bits)", read(sysfs.join("dma_mask_bits")));
+    o.kv_opt("Boot VGA", read(sysfs.join("boot_vga")).map(|v| if v == "1" { "yes".into() } else { "no".to_string() }));
     o.kv_opt("IRQ", read(sysfs.join("irq")));
-    o.kv_opt("Zarządzanie energią PCI", read(sysfs.join("power/runtime_status")));
-    o.kv_opt("Sterownik", fs::read_link(sysfs.join("driver")).ok().and_then(|p| {
+    o.kv_opt("PCI runtime power", read(sysfs.join("power/runtime_status")));
+    o.kv_opt("Driver", fs::read_link(sysfs.join("driver")).ok().and_then(|p| {
         p.file_name().map(|n| n.to_string_lossy().to_string())
     }));
 }
@@ -203,26 +203,26 @@ fn oem_name(id: u64) -> &'static str {
     }
 }
 
-/// Różne pojedyncze pliki sterownika (tryb zasilania, reset, izolacja...).
+/// Assorted single-file driver state (power state, resets, isolation...).
 pub fn driver_state(o: &mut Out, sysfs: &Path) {
-    o.kv_opt("Poziom wydajności (DPM)", read(sysfs.join("power_dpm_force_performance_level")));
-    o.kv_opt("Stan zasilania DPM", read(sysfs.join("power_dpm_state")));
-    o.kv_opt("Liczba stanów mocy", read(sysfs.join("pp_num_states")).map(|s| s.replace('\n', "; ")));
+    o.kv_opt("Performance level (DPM)", read(sysfs.join("power_dpm_force_performance_level")));
+    o.kv_opt("DPM power state", read(sysfs.join("power_dpm_state")));
+    o.kv_opt("Power state count", read(sysfs.join("pp_num_states")).map(|s| s.replace('\n', "; ")));
     o.kv_opt("Enforce isolation", read(sysfs.join("enforce_isolation")));
     o.kv_opt("Thermal throttling log", read(sysfs.join("thermal_throttling_logging")));
     for (f, label) in [
-        ("gfx_reset_mask", "Maska resetu GFX"),
-        ("compute_reset_mask", "Maska resetu Compute"),
-        ("sdma_reset_mask", "Maska resetu SDMA"),
-        ("vcn_reset_mask", "Maska resetu VCN"),
-        ("jpeg_reset_mask", "Maska resetu JPEG"),
+        ("gfx_reset_mask", "GFX reset mask"),
+        ("compute_reset_mask", "Compute reset mask"),
+        ("sdma_reset_mask", "SDMA reset mask"),
+        ("vcn_reset_mask", "VCN reset mask"),
+        ("jpeg_reset_mask", "JPEG reset mask"),
     ] {
         o.kv_opt(label, read(sysfs.join(f)));
     }
     if let Some(m) = read(sysfs.join("reset_method")) {
-        o.kv("Metoda resetu PCI", m);
+        o.kv("PCI reset method", m);
     }
-    o.kv_opt("Cleaner shader", read(sysfs.join("run_cleaner_shader")).map(|_| "dostępny".to_string()));
+    o.kv_opt("Cleaner shader", read(sysfs.join("run_cleaner_shader")).map(|_| "available".to_string()));
     o.kv_opt("VBIOS (sysfs)", {
         let v = read(sysfs.join("vbios_version"));
         let b = read(sysfs.join("vbios_build"));
@@ -235,7 +235,7 @@ pub fn driver_state(o: &mut Out, sysfs: &Path) {
 }
 
 pub fn busy_counters(o: &mut Out, sysfs: &Path) {
-    for (f, label) in [("gpu_busy_percent", "GPU busy"), ("mem_busy_percent", "Pamięć busy"), ("vcn_busy_percent", "VCN busy")] {
+    for (f, label) in [("gpu_busy_percent", "GPU busy"), ("mem_busy_percent", "Memory busy"), ("vcn_busy_percent", "VCN busy")] {
         if let Some(v) = read_u64(sysfs.join(f)) {
             o.kv(label, ui::bar(v as f32, 24));
         }
@@ -244,16 +244,16 @@ pub fn busy_counters(o: &mut Out, sysfs: &Path) {
 
 pub fn extra_memory(o: &mut Out, sysfs: &Path) {
     for (f, label) in [
-        ("mem_info_vram_used", "VRAM używane (sysfs)"),
-        ("mem_info_vis_vram_used", "Widoczny VRAM używany"),
-        ("mem_info_gtt_used", "GTT używane"),
-        ("mem_info_preempt_used", "Pamięć preempt używana"),
+        ("mem_info_vram_used", "VRAM used (sysfs)"),
+        ("mem_info_vis_vram_used", "Visible VRAM used"),
+        ("mem_info_gtt_used", "GTT used"),
+        ("mem_info_preempt_used", "Preempt memory used"),
     ] {
         if let Some(v) = read_u64(sysfs.join(f)) {
             o.kv(label, ui::bytes(v));
         }
     }
-    o.kv_opt("Producent pamięci", read(sysfs.join("mem_info_vram_vendor")));
+    o.kv_opt("Memory vendor", read(sysfs.join("mem_info_vram_vendor")));
 }
 
 pub fn firmware_dir(o: &mut Out, sysfs: &Path) {
@@ -267,7 +267,7 @@ pub fn firmware_dir(o: &mut Out, sysfs: &Path) {
         .collect();
     v.sort();
     o.sub("Firmware (sysfs fw_version)");
-    let rows: Vec<Vec<String>> = std::iter::once(vec!["KOMPONENT".into(), "WERSJA".into()])
+    let rows: Vec<Vec<String>> = std::iter::once(vec!["COMPONENT".into(), "VERSION".into()])
         .chain(v.into_iter().map(|(n, ver)| vec![n.to_uppercase(), ver]))
         .collect();
     o.raw(ui::table(&rows, "    ").trim_end());
@@ -281,11 +281,11 @@ pub fn module_params(o: &mut Out) {
         .collect();
     v.sort();
     if let Some(ver) = read("/sys/module/amdgpu/version") {
-        o.kv("Wersja modułu", ver);
+        o.kv("Module version", ver);
     }
     o.kv_opt("Kernel", read("/proc/sys/kernel/osrelease"));
-    o.sub("Parametry modułu amdgpu");
-    // dwie kolumny, żeby było zwarcie
+    o.sub("amdgpu module parameters");
+    // two columns to keep the output compact
     let half = v.len().div_ceil(2);
     for i in 0..half {
         let l = &v[i];
@@ -399,33 +399,33 @@ fn parse_edid(b: &[u8]) -> Option<Edid> {
 pub fn print_displays(o: &mut Out, card_name: &str) {
     let list = displays(card_name);
     if list.is_empty() {
-        o.note("brak złączy");
+        o.note("no connectors");
         return;
     }
     for d in list {
         let connected = d.status == "connected";
-        let badge = if connected { ui::green("● podłączony") } else { ui::dim("○ brak sygnału") };
+        let badge = if connected { ui::green("● connected") } else { ui::dim("○ no signal") };
         o.sub(&format!("{}  {badge}", d.name));
         if !connected {
             continue;
         }
-        o.kv("Włączony / DPMS", format!("{} / {}", d.enabled, d.dpms.clone().unwrap_or_else(|| "?".into())));
+        o.kv("Enabled / DPMS", format!("{} / {}", d.enabled, d.dpms.clone().unwrap_or_else(|| "?".into())));
         if let Some(e) = &d.edid {
-            let mon = e.model.clone().unwrap_or_else(|| "(brak nazwy)".into());
+            let mon = e.model.clone().unwrap_or_else(|| "(no name)".into());
             o.kv("Monitor", format!("{mon}  [{} {:04X}]", e.manufacturer, e.product));
-            o.kv("Produkcja", format!("tydzień {} / {}", e.week, e.year));
+            o.kv("Manufactured", format!("week {} / {}", e.week, e.year));
             let sn = e.serial_text.clone().or_else(|| (e.serial != 0).then(|| e.serial.to_string()));
-            o.kv_opt("Numer seryjny", sn);
+            o.kv_opt("Serial number", sn);
             let (w, h) = e.size_cm;
             if w > 0 && h > 0 {
                 let diag = ((w as f32).powi(2) + (h as f32).powi(2)).sqrt() / 2.54;
-                o.kv("Rozmiar fizyczny", format!("{w}×{h} cm  (~{diag:.1}\")"));
+                o.kv("Physical size", format!("{w}×{h} cm  (~{diag:.1}\")"));
             }
-            o.kv("Wejście", if e.digital { "cyfrowe" } else { "analogowe" });
+            o.kv("Input", if e.digital { "digital" } else { "analog" });
             if let Some((w, h, hz)) = e.preferred {
-                o.kv("Tryb natywny (EDID)", format!("{w}×{h} @ {hz:.2} Hz"));
+                o.kv("Native mode (EDID)", format!("{w}×{h} @ {hz:.2} Hz"));
             }
-            o.kv("Bloki rozszerzeń EDID", e.ext_blocks);
+            o.kv("EDID extension blocks", e.ext_blocks);
         }
         if !d.modes.is_empty() {
             let shown: Vec<_> = d.modes.iter().take(12).cloned().collect();
@@ -434,7 +434,7 @@ pub fn print_displays(o: &mut Out, card_name: &str) {
             if more > 0 {
                 s.push_str(&ui::dim(&format!("  (+{more})")));
             }
-            o.kv(&format!("Tryby ({})", d.modes.len()), s);
+            o.kv(&format!("Modes ({})", d.modes.len()), s);
         }
     }
 }
@@ -448,7 +448,7 @@ pub fn backlight(o: &mut Out) {
             continue;
         }
         if let (Some(cur), Some(max)) = (read_u64(p.join("actual_brightness")), read_u64(p.join("max_brightness"))) {
-            o.kv(&format!("Podświetlenie ({name})"), ui::bar(cur as f32 * 100.0 / max.max(1) as f32, 24));
+            o.kv(&format!("Backlight ({name})"), ui::bar(cur as f32 * 100.0 / max.max(1) as f32, 24));
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Małe helpery do czytelnego formatowania: kolory, paski, jednostki, sekcje.
+//! Small helpers for readable formatting: colors, bars, units, sections.
 
 use std::fmt::{Display, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,19 +24,19 @@ pub fn green(s: &str) -> String { paint("32", s) }
 pub fn yellow(s: &str) -> String { paint("33", s) }
 pub fn red(s: &str) -> String { paint("31", s) }
 
-/// Kolor zależny od progu procentowego (zielony / żółty / czerwony).
+/// Color chosen by a percentage threshold (green / yellow / red).
 pub fn by_pct(pct: f32, s: &str) -> String {
     if pct >= 90.0 { red(s) } else if pct >= 60.0 { yellow(s) } else { green(s) }
 }
 
-/// Pasek postępu `[██████░░░░] 60%`.
+/// Progress bar like `██████░░░░  60%`.
 pub fn bar(pct: f32, width: usize) -> String {
     let pct = pct.clamp(0.0, 100.0);
     let filled = ((pct / 100.0) * width as f32).round() as usize;
     let mut s = String::new();
     s.push_str(&"█".repeat(filled));
     s.push_str(&dim(&"░".repeat(width - filled)));
-    format!("{} {}", by_pct(pct, &s).replace("░", "░"), by_pct(pct, &format!("{pct:>3.0}%")))
+    format!("{} {}", by_pct(pct, &s), by_pct(pct, &format!("{pct:>3.0}%")))
 }
 
 pub fn bytes(b: u64) -> String {
@@ -52,11 +52,11 @@ pub fn bytes(b: u64) -> String {
 
 pub fn kib(k: u64) -> String { bytes(k * 1024) }
 
-/// Bufor wyjściowy z pomocnikami do sekcji i par klucz-wartość.
+/// Output buffer with helpers for sections and key-value pairs.
 pub struct Out {
     pub buf: String,
     pub label_w: usize,
-    /// Nagłówek podsekcji wypisywany dopiero, gdy pojawi się pod nim jakaś treść.
+    /// Sub-section header that is only printed once some content follows it.
     pending: Option<String>,
 }
 
@@ -71,7 +71,7 @@ impl Out {
         }
     }
 
-    /// Dokleja gotowy fragment (np. z innego `Out`), zachowując kolejność nagłówków.
+    /// Appends a finished fragment (e.g. from another `Out`), keeping header order.
     pub fn append(&mut self, other: &Out) {
         self.flush();
         self.buf.push_str(&other.buf);
@@ -89,7 +89,7 @@ impl Out {
 
     pub fn kv(&mut self, label: &str, val: impl Display) {
         self.flush();
-        let _ = writeln!(self.buf, "  {:<w$} {}", dim(&format!("{label}")), val, w = self.label_w + ansi_extra(label));
+        let _ = writeln!(self.buf, "  {:<w$} {}", dim(label), val, w = self.label_w + ansi_extra(label));
     }
 
     pub fn kv_opt<T: Display>(&mut self, label: &str, val: Option<T>) {
@@ -114,12 +114,12 @@ impl Out {
     }
 }
 
-/// `dim()` dokłada znaki ANSI, które psują wyrównanie `{:<w$}` – dokładamy je do szerokości.
+/// `dim()` adds ANSI bytes that break `{:<w$}` alignment, so add them to the width.
 fn ansi_extra(label: &str) -> usize {
     dim(label).chars().count() - label.chars().count()
 }
 
-/// Formatuje tabelę: pierwsza linia to nagłówek, kolumny wyrównane do maksymalnej szerokości.
+/// Formats a table: the first row is the header, columns are padded to the widest cell.
 pub fn table(rows: &[Vec<String>], indent: &str) -> String {
     if rows.is_empty() {
         return String::new();
@@ -128,14 +128,14 @@ pub fn table(rows: &[Vec<String>], indent: &str) -> String {
     let mut w = vec![0usize; cols];
     for r in rows {
         for (i, c) in r.iter().enumerate() {
-            w[i] = w[i].max(c.chars().count());
+            w[i] = w[i].max(visible_len(c));
         }
     }
     let mut s = String::new();
     for (ri, r) in rows.iter().enumerate() {
         s.push_str(indent);
         for (i, c) in r.iter().enumerate() {
-            let pad = w[i].saturating_sub(c.chars().count());
+            let pad = w[i].saturating_sub(visible_len(c));
             if ri == 0 {
                 s.push_str(&bold(c));
             } else {
@@ -148,4 +148,22 @@ pub fn table(rows: &[Vec<String>], indent: &str) -> String {
         s.push('\n');
     }
     s
+}
+
+/// Length of a string without ANSI escape sequences.
+pub fn visible_len(s: &str) -> usize {
+    let mut n = 0;
+    let mut esc = false;
+    for c in s.chars() {
+        if esc {
+            if c == 'm' {
+                esc = false;
+            }
+        } else if c == '\x1b' {
+            esc = true;
+        } else {
+            n += 1;
+        }
+    }
+    n
 }

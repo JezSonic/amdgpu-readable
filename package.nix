@@ -6,9 +6,9 @@
   makeWrapper,
   rocmPackages,
   rgp,
-  # amd-smi w PATH wrappera (sekcja "amdsmi"); wolne oprogramowanie
+  # Put amd-smi on the wrapper PATH (used by the "amdsmi" section); free software
   withAmdSmi ? true,
-  # Radeon GPU Profiler jest unfree – włączane jawnie (wymaga allowUnfree)
+  # Radeon GPU Profiler is unfree, so it is opt-in (requires allowUnfree)
   withRgp ? false,
 }:
 
@@ -22,7 +22,7 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [ pkg-config makeWrapper ];
   buildInputs = [ libdrm ];
 
-  # Narzędzia dokładamy na KONIEC PATH, więc własne wersje użytkownika mają pierwszeństwo.
+  # The tools are appended to the END of PATH, so the user's own versions take precedence.
   postInstall =
     let
       extra =
@@ -35,7 +35,7 @@ rustPlatform.buildRustPackage {
     '';
 
   meta = {
-    description = "Czytelny podgląd wszystkich informacji o karcie AMD (amdgpu_top + sysfs + amd-smi + RGP)";
+    description = "Readable view of all information about an AMD GPU (amdgpu_top + sysfs + amd-smi + RGP)";
     license = lib.licenses.mit;
     platforms = [ "x86_64-linux" "aarch64-linux" ];
     mainProgram = "amdgpu-readable";
